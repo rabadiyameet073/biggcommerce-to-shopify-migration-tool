@@ -1,0 +1,94 @@
+{
+  "cSpell.words": [
+    "Metafield",
+    "Metafields",
+    "metafield",
+    "venv",
+    "uvicorn",
+    "cspell",
+    "spellright"
+  ],
+  "cspell.words": [
+    "Metafield",
+    "Metafields",
+    "metafield",
+    "venv",
+    "uvicorn",
+    "cspell",
+    "spellright"
+  ],
+  "spellright.words": [
+    "Metafield",
+    "Metafields",
+    "metafield",
+    "venv",
+    "uvicorn",
+    "cspell",
+    "spellright"
+  ],
+  "ltex.dictionary": {
+    "en": [
+      "Metafield",
+      "Metafields",
+      "metafield",
+      "venv",
+      "uvicorn",
+      "cspell",
+      "spellright"
+    ],
+    "en-US": [
+      "Metafield",
+      "Metafields",
+      "metafield",
+      "venv",
+      "uvicorn",
+      "cspell",
+      "spellright"
+    ],
+    "en-GB": [
+      "Metafield",
+      "Metafields",
+      "metafield",
+      "venv",
+      "uvicorn",
+      "cspell",
+      "spellright"
+    ],
+    "en-CA": [
+      "Metafield",
+      "Metafields",
+      "metafield",
+      "venv",
+      "uvicorn",
+      "cspell",
+      "spellright"
+    ],
+    "en-AU": [
+      "Metafield",
+      "Metafields",
+      "metafield",
+      "venv",
+      "uvicorn",
+      "cspell",
+      "spellright"
+    ]
+  },
+  "ltex.userWords": [
+    "Metafield",
+    "Metafields",
+    "metafield",
+    "venv",
+    "uvicorn",
+    "cspell",
+    "spellright"
+  ],
+  "spellcheck.whitelist": [
+    "Metafield",
+    "Metafields",
+    "metafield",
+    "venv",
+    "uvicorn",
+    "cspell",
+    "spellright"
+  ]
+}

@@ -1,0 +1,52 @@
+# Environment and Secrets
+.env
+*.env
+*.env.*
+!*.env.example
+*credentials*.txt
+BigCommerceAPI-credentials*
+input.txt
+
+# Python & Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Node & Frontend
+node_modules/
+**/node_modules/
+frontend/dist/
+dist-ssr/
+*.local
+
+# SQLite and Databases
+*.db
+*.sqlite
+*.sqlite3
+migration.db
+backend/migration.db
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# System & Editor files
+.DS_Store
+Thumbs.db
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
