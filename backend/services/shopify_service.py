@@ -1,8 +1,37 @@
+import asyncio
+import os
+import re
+import urllib.parse
+from email.utils import parsedate_to_datetime
+
 import httpx
 import logging
 from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+# Shopify retires REST API versions after about a year; override with SHOPIFY_API_VERSION if needed.
+SHOPIFY_API_VERSION = os.environ.get("SHOPIFY_API_VERSION", "2025-10")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _error_text(res: httpx.Response) -> str:
+    """Turn a Shopify error response into one readable line."""
+    try:
+        errors = res.json().get("errors")
+    except Exception:
+        errors = None
+    if isinstance(errors, dict):
+        parts = []
+        for field, msgs in errors.items():
+            msgs = msgs if isinstance(msgs, list) else [msgs]
+            parts.append(f"{field} {'; '.join(str(m) for m in msgs)}")
+        text = ", ".join(parts)
+    elif errors:
+        text = str(errors)
+    else:
+        text = res.text[:300]
+    return f"HTTP {res.status_code}: {text}"
 
 def clean_shopify_store_name(store_name: str) -> str:
     if not store_name:
@@ -22,16 +51,44 @@ class ShopifyService:
     def __init__(self, store_name: str, access_token: str):
         self.store_name = clean_shopify_store_name(store_name)
         self.access_token = access_token.strip()
-        self.base_url = f"https://{self.store_name}/admin/api/2024-04"
+        self.base_url = f"https://{self.store_name}/admin/api/{SHOPIFY_API_VERSION}"
         self.headers = {
             "X-Shopify-Access-Token": self.access_token,
             "Content-Type": "application/json"
         }
+        # Reason for the most recent failed call, shown in the migration log.
+        self.last_error: Optional[str] = None
+
+    async def _request(self, method: str, path: str, json: Optional[dict] = None, timeout: float = 25.0) -> httpx.Response:
+        """Send a request; wait and retry when Shopify rate-limits (429) or has a temporary error (5xx)."""
+        url = f"{self.base_url}/{path}"
+        res = None
+        for attempt in range(6):
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    res = await client.request(method, url, headers=self.headers, json=json)
+            except httpx.RequestError:
+                # A timed-out create may still have succeeded in Shopify: never resend writes blindly.
+                if method != "GET" or attempt == 5:
+                    raise
+                await asyncio.sleep(2 * (attempt + 1))
+                continue
+            if res.status_code == 429 or res.status_code >= 500:
+                try:
+                    wait = float(res.headers.get("Retry-After", 2))
+                except ValueError:
+                    wait = 2.0
+                wait = min(max(wait, 1.0), 20.0) * (1 if res.status_code == 429 else attempt + 1)
+                logger.warning("Shopify returned %s, retrying in %.1fs", res.status_code, wait)
+                await asyncio.sleep(wait)
+                continue
+            return res
+        return res
 
     def is_mock(self) -> bool:
         """Check if service is configured with placeholder/mock credentials."""
         return (
-            "..." in self.access_token 
+            "..." in self.access_token
             or self.access_token.lower() in ["mock", "placeholder", "****"]
             or self.access_token.startswith("mock_")
             or self.store_name.lower().startswith("mock")
@@ -58,10 +115,9 @@ class ShopifyService:
             logger.info("Shopify Service: Running in MOCK/SIMULATION mode due to placeholder/mock credentials.")
             return True
 
-        url = f"{self.base_url}/shop.json"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                res = await client.get(url, headers=self.headers)
+            if True:
+                res = await self._request("GET", "shop.json", timeout=15.0)
                 if res.status_code == 200:
                     shop_data = res.json().get("shop", {})
                     logger.info(f"Shopify connected successfully to: {shop_data.get('name', 'Unknown')} ({shop_data.get('domain', '')})")
@@ -99,7 +155,6 @@ class ShopifyService:
             logger.info(f"[MOCK] Created Shopify Collection for '{title}' (ID: {mock_id})")
             return mock_id
 
-        url = f"{self.base_url}/custom_collections.json"
         body = {
             "custom_collection": {
                 "title": title,
@@ -108,19 +163,16 @@ class ShopifyService:
             }
         }
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                res = await client.post(url, headers=self.headers, json=body)
-                if res.status_code == 201:
-                    collection_id = res.json().get("custom_collection", {}).get("id")
-                    logger.info(f"Successfully created collection '{title}' (ID: {collection_id})")
-                    return collection_id
-                elif res.status_code == 422:
-                    logger.warning(f"Collection '{title}' may already exist or has validation errors: {res.text}")
-                    return None
-                else:
-                    logger.error(f"Failed to create collection '{title}' (HTTP {res.status_code}): {res.text}")
-                    return None
+            res = await self._request("POST", "custom_collections.json", body)
+            if res.status_code == 201:
+                collection_id = res.json().get("custom_collection", {}).get("id")
+                logger.info(f"Successfully created collection '{title}' (ID: {collection_id})")
+                return collection_id
+            self.last_error = _error_text(res)
+            logger.error(f"Failed to create collection '{title}': {self.last_error}")
+            return None
         except Exception as e:
+            self.last_error = f"Network error: {e.__class__.__name__}"
             logger.error(f"Error creating collection '{title}': {e}")
             return None
 
@@ -135,8 +187,6 @@ class ShopifyService:
             logger.info(f"[MOCK] Created product '{bc_product.get('name')}' in Shopify (ID: {mock_id})")
             return mock_id
 
-        url = f"{self.base_url}/products.json"
-        
         # Determine vendor (Brand)
         brand_id = bc_product.get("brand_id")
         vendor = brand_mapping.get(brand_id, "") if brand_id else ""
@@ -152,7 +202,7 @@ class ShopifyService:
         title = bc_product.get("name")
         body_html = bc_product.get("description", "")
         product_type = bc_product.get("type", "")
-        
+
         # We will collect custom tags and metafields based on mapping rules
         custom_tags = []
         metafields = []
@@ -248,9 +298,9 @@ class ShopifyService:
         # Map Options & Variants
         shopify_options = []
         shopify_variants = []
-        
+
         bc_variants = bc_product.get("variants", [])
-        
+
         # Identify options
         options_map = {} # Name -> List of values
         for var in bc_variants:
@@ -282,7 +332,7 @@ class ShopifyService:
                     "inventory_policy": "deny",
                     "fulfillment_service": "manual"
                 }
-                
+
                 # Check for comparison price/sale price from variants if direct rule didn't overwrite
                 if bc_var.get("retail_price"):
                     variant_data["compare_at_price"] = str(bc_var.get("retail_price"))
@@ -301,9 +351,9 @@ class ShopifyService:
                     if opt_name in opt_index_map:
                         idx = opt_index_map[opt_name]
                         variant_data[f"option{idx}"] = opt_label
-                
+
                 shopify_variants.append(variant_data)
-        
+
         # If no variants or options, create default single variant
         if not shopify_variants:
             shopify_variants.append({
@@ -323,7 +373,7 @@ class ShopifyService:
         if bc_product.get("search_keywords"):
             tags_list.append(bc_product.get("search_keywords"))
         tags_list.extend(custom_tags)
-        
+
         # Base Product Body — always set status to active and published_scope to global
         body = {
             "product": {
@@ -345,14 +395,14 @@ class ShopifyService:
             body["product"]["metafields"] = metafields
 
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                res = await client.post(url, headers=self.headers, json=body)
-                if res.status_code == 201:
-                    return res.json().get("product", {}).get("id")
-                else:
-                    logger.error(f"Failed to create product '{bc_product.get('name')}': {res.text}")
-                    return None
+            res = await self._request("POST", "products.json", body, timeout=60.0)
+            if res.status_code == 201:
+                return res.json().get("product", {}).get("id")
+            self.last_error = _error_text(res)
+            logger.error(f"Failed to create product '{bc_product.get('name')}': {self.last_error}")
+            return None
         except Exception as e:
+            self.last_error = f"Network error: {e.__class__.__name__} (check Shopify before retrying this product)"
             logger.error(f"Error creating product '{bc_product.get('name')}': {e}")
             return None
 
@@ -363,7 +413,6 @@ class ShopifyService:
             logger.info(f"[MOCK] Linked product ID {product_id} to Shopify Collection ID: {collection_id}")
             return True
 
-        url = f"{self.base_url}/collects.json"
         body = {
             "collect": {
                 "product_id": product_id,
@@ -371,13 +420,12 @@ class ShopifyService:
             }
         }
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                res = await client.post(url, headers=self.headers, json=body)
-                if res.status_code == 201:
-                    return True
-                else:
-                    logger.error(f"Failed to link product {product_id} to collection {collection_id} (HTTP {res.status_code}): {res.text}")
-                    return False
+            res = await self._request("POST", "collects.json", body)
+            if res.status_code == 201:
+                return True
+            self.last_error = _error_text(res)
+            logger.error(f"Failed to link product {product_id} to collection {collection_id}: {self.last_error}")
+            return False
         except Exception as e:
             logger.error(f"Error linking product {product_id} to collection {collection_id}: {e}")
             return False
@@ -390,8 +438,6 @@ class ShopifyService:
             logger.info(f"[MOCK] Created customer '{bc_customer.get('email')}' in Shopify (ID: {mock_id})")
             return mock_id
 
-        url = f"{self.base_url}/customers.json"
-        
         # Compile billing addresses
         shopify_addresses = []
         for addr in bc_customer.get("addresses", []):
@@ -407,30 +453,52 @@ class ShopifyService:
                 "phone": addr.get("phone", "")
             })
 
-        body = {
-            "customer": {
-                "first_name": bc_customer.get("first_name", ""),
-                "last_name": bc_customer.get("last_name", ""),
-                "email": bc_customer.get("email"),
-                "phone": bc_customer.get("phone", ""),
-                "verified_email": True,
-                "addresses": shopify_addresses
-            }
+        customer = {
+            "first_name": bc_customer.get("first_name", ""),
+            "last_name": bc_customer.get("last_name", ""),
+            "email": bc_customer.get("email"),
+            "verified_email": True,
+            "send_email_invite": False,
+            "addresses": shopify_addresses,
+            "note": f"Migrated from BigCommerce customer ID: {bc_customer.get('id')}",
         }
+        if bc_customer.get("phone"):
+            customer["phone"] = bc_customer.get("phone")
 
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                res = await client.post(url, headers=self.headers, json=body)
-                if res.status_code == 201:
-                    return res.json().get("customer", {}).get("id")
-                else:
-                    logger.error(f"Failed to create customer '{bc_customer.get('email')}': {res.text}")
-                    return None
+            res = await self._request("POST", "customers.json", {"customer": customer})
+            if res.status_code == 422 and "phone" in res.text.lower() and "phone" in customer:
+                # Shopify is strict about phone formats: keep the customer, drop the phone.
+                customer.pop("phone")
+                for addr in customer["addresses"]:
+                    addr.pop("phone", None)
+                res = await self._request("POST", "customers.json", {"customer": customer})
+            if res.status_code == 201:
+                return res.json().get("customer", {}).get("id")
+            self.last_error = _error_text(res)
+            logger.error(f"Failed to create customer '{bc_customer.get('email')}': {self.last_error}")
+            return None
         except Exception as e:
+            self.last_error = f"Network error: {e.__class__.__name__}"
             logger.error(f"Error creating customer '{bc_customer.get('email')}': {e}")
             return None
 
-    async def create_order(self, bc_order: Dict) -> Optional[int]:
+    async def find_customer_by_email(self, email: str) -> Optional[int]:
+        """Return the ID of the Shopify customer that already uses this email, if any."""
+        if not email or self.is_mock():
+            return None
+        try:
+            query = urllib.parse.quote(f"email:{email}")
+            res = await self._request("GET", f"customers/search.json?query={query}&fields=id,email")
+            if res.status_code == 200:
+                for cust in res.json().get("customers", []):
+                    if (cust.get("email") or "").lower() == email.lower():
+                        return cust.get("id")
+        except Exception as e:
+            logger.warning(f"Customer lookup failed for {email}: {e}")
+        return None
+
+    async def create_order(self, bc_order: Dict, customer_id: Optional[int] = None) -> Optional[int]:
         """Map and create a historical order in Shopify."""
         self.validate_credentials()
         if self.is_mock():
@@ -438,8 +506,6 @@ class ShopifyService:
             logger.info(f"[MOCK] Created order #{bc_order.get('id')} in Shopify (ID: {mock_id})")
             return mock_id
 
-        url = f"{self.base_url}/orders.json"
-        
         # Map Line Items
         line_items = []
         for prod in bc_order.get("products", []):
@@ -462,7 +528,7 @@ class ShopifyService:
         status_id = bc_order.get("status_id")
         financial_status = "paid"
         fulfillment_status = "fulfilled"
-        
+
         # BigCommerce Status mappings
         # 2 = Completed, 10 = Completed/Completed, etc.
         if status_id in [0, 1, 7]: # Incomplete, Pending, Awaiting Payment
@@ -489,11 +555,11 @@ class ShopifyService:
             "phone": billing.get("phone", "")
         }
 
+        email = (billing.get("email") or "").strip()
         body = {
             "order": {
                 "line_items": line_items,
                 "billing_address": shopify_billing,
-                "email": billing.get("email") or bc_order.get("customer_id", ""),
                 "financial_status": financial_status,
                 "fulfillment_status": fulfillment_status,
                 "subtotal_price": float(bc_order.get("subtotal_inc_tax") or bc_order.get("subtotal_ex_tax") or 0.0),
@@ -501,18 +567,32 @@ class ShopifyService:
                 "total_price": float(bc_order.get("total_inc_tax") or 0.0),
                 "send_receipt": False,
                 "send_fulfillment_receipt": False,
+                # Historical order: leave Shopify inventory untouched.
+                "inventory_behaviour": "bypass",
+                "tags": "bc-migration",
                 "note": f"Migrated from BigCommerce Order ID: {bc_order.get('id')}"
             }
         }
+        if EMAIL_RE.match(email):
+            body["order"]["email"] = email
+        if customer_id:
+            body["order"]["customer"] = {"id": customer_id}
+        if bc_order.get("date_created"):
+            try:
+                body["order"]["processed_at"] = parsedate_to_datetime(bc_order["date_created"]).isoformat()
+            except (TypeError, ValueError):
+                pass
+        if not fulfillment_status or fulfillment_status == "restocked":
+            body["order"].pop("fulfillment_status")
 
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                res = await client.post(url, headers=self.headers, json=body)
-                if res.status_code == 201:
-                    return res.json().get("order", {}).get("id")
-                else:
-                    logger.error(f"Failed to create order {bc_order.get('id')}: {res.text}")
-                    return None
+            res = await self._request("POST", "orders.json", body)
+            if res.status_code == 201:
+                return res.json().get("order", {}).get("id")
+            self.last_error = _error_text(res)
+            logger.error(f"Failed to create order {bc_order.get('id')}: {self.last_error}")
+            return None
         except Exception as e:
+            self.last_error = f"Network error: {e.__class__.__name__} (check Shopify before retrying this order)"
             logger.error(f"Error creating order {bc_order.get('id')}: {e}")
             return None

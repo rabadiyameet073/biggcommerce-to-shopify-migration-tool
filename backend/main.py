@@ -43,7 +43,7 @@ Base.metadata.create_all(bind=engine)
 from sqlalchemy import inspect, text
 try:
     inspector = inspect(engine)
-    
+
     # Check projects table columns
     projects_columns = [c['name'] for c in inspector.get_columns('projects')]
     if 'lifecycle_status' not in projects_columns:
@@ -51,7 +51,7 @@ try:
             conn.execute(text("ALTER TABLE projects ADD COLUMN lifecycle_status TEXT"))
             conn.commit()
             logger.info("Added lifecycle_status column to projects table")
-            
+
     # Check migration_jobs table columns
     migration_jobs_columns = [c['name'] for c in inspector.get_columns('migration_jobs')]
     jobs_to_add = [
@@ -69,6 +69,22 @@ try:
                 logger.info(f"Added {col_name} column to migration_jobs table")
 except Exception as e:
     logger.warning(f"Database migration check failed/already applied: {e}")
+
+# A job that was running when the server stopped can never finish: mark it so the
+# project is not blocked. Running the migration again skips what already reached Shopify.
+try:
+    from backend.database import SessionLocal as _SessionLocal
+    _db = _SessionLocal()
+    for _job in _db.query(MigrationJobModel).filter(MigrationJobModel.status.in_(["running", "pending"])).all():
+        _job.status = "failed"
+        _job.completed_at = datetime.datetime.utcnow()
+        _db.add(LogModel(job_id=_job.id, level="ERROR",
+                         message="Interrupted: the server stopped while this job was running. "
+                                 "Start the migration again; records already in Shopify are skipped."))
+    _db.commit()
+    _db.close()
+except Exception as e:
+    logger.warning(f"Could not recover interrupted jobs: {e}")
 
 app = FastAPI(title="BigCommerce to Shopify Migration Platform")
 
@@ -177,22 +193,22 @@ def delete_project(project_id: int, db: Session = Depends(get_db)):
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
         raise HTTPException(status_code=404, detail="Project not found.")
-    
+
     # 1. Delete mapping rules
     db.query(MappingRuleModel).filter(MappingRuleModel.project_id == project_id).delete(synchronize_session=False)
-    
+
     # 2. Delete connections
     db.query(ConnectionModel).filter(ConnectionModel.project_id == project_id).delete(synchronize_session=False)
-    
+
     # 3. Delete entity mappings
     db.query(EntityMappingModel).filter(EntityMappingModel.project_id == project_id).delete(synchronize_session=False)
-    
+
     # 4. Delete migration jobs and their logs
     job_ids = [j.id for j in db.query(MigrationJobModel).filter(MigrationJobModel.project_id == project_id).all()]
     if job_ids:
         db.query(LogModel).filter(LogModel.job_id.in_(job_ids)).delete(synchronize_session=False)
         db.query(MigrationJobModel).filter(MigrationJobModel.id.in_(job_ids)).delete(synchronize_session=False)
-        
+
     # 5. Delete project
     db.delete(project)
     db.commit()
@@ -275,14 +291,14 @@ def delete_connection(project_id: int, connection_id: int, db: Session = Depends
     ).first()
     if not conn:
         raise HTTPException(status_code=404, detail="Connection not found.")
-    
+
     db.delete(conn)
-    
+
     # Update project status if needed
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if project and project.status in ("CONNECTION_VALIDATED", "AUDIT_COMPLETE", "MAPPING_REQUIRED"):
         project.status = "CONNECTION_PENDING"
-        
+
     db.commit()
     return {"message": "Disconnected and connection deleted successfully."}
 
@@ -330,7 +346,7 @@ async def validate_connection(project_id: int, connection_id: int, db: Session =
             store_name=conn.sf_store_name,
             access_token=conn.sf_access_token
         )
-        
+
         is_connected = False
         error_msg = "Connection failed"
         try:
@@ -340,7 +356,7 @@ async def validate_connection(project_id: int, connection_id: int, db: Session =
                 error_msg = "Shopify connection failed. Please check your shop name and access token."
         except Exception as e:
             error_msg = str(e)
-            
+
         capabilities = {}
         if is_connected:
             capabilities = {
@@ -713,7 +729,7 @@ def advance_project_lifecycle(project_id: int, phase_id: int, db: Session = Depe
     # Use flag_modified to ensure SQLAlchemy detects the JSON change
     from sqlalchemy.orm.attributes import flag_modified
     flag_modified(project, "lifecycle_status")
-    
+
     db.commit()
     db.refresh(project)
     return {"message": f"Phase {phase_id} marked as COMPLETE.", "lifecycle_status": project.lifecycle_status, "project_status": project.status}
@@ -848,10 +864,10 @@ def start_project_migration(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found.")
 
-    # Check for active migration
+    # Check for active migration (a just-created job is "pending" until the worker picks it up)
     active_job = db.query(MigrationJobModel).filter(
         MigrationJobModel.project_id == project_id,
-        MigrationJobModel.status == "running"
+        MigrationJobModel.status.in_(["running", "pending"])
     ).first()
     if active_job:
         raise HTTPException(status_code=400, detail="A migration is already in progress for this project.")
@@ -868,6 +884,12 @@ def start_project_migration(
 
     if not bc_conn or not sf_conn:
         raise HTTPException(status_code=400, detail="Both BigCommerce and Shopify connections required.")
+    if bc_conn.validation_status != "VALID" or sf_conn.validation_status != "VALID":
+        raise HTTPException(status_code=400, detail="Test both store connections (both must show as connected) before starting.")
+
+    allowed = {"brands", "categories", "products", "customers", "orders"}
+    if migration_req and not [e for e in migration_req.entities if e in allowed]:
+        raise HTTPException(status_code=400, detail="Choose at least one of: brands, categories, products, customers, orders.")
 
     # Create job
     job = MigrationJobModel(project_id=project_id, status="pending")
@@ -930,7 +952,7 @@ def cancel_project_migration(project_id: int, db: Session = Depends(get_db)):
     """Cancel the active migration job for a specific project."""
     active_job = db.query(MigrationJobModel).filter(
         MigrationJobModel.project_id == project_id,
-        MigrationJobModel.status == "running"
+        MigrationJobModel.status.in_(["running", "pending"])
     ).first()
     if not active_job:
         raise HTTPException(status_code=400, detail="No active migration to cancel for this project.")
@@ -954,17 +976,17 @@ async def test_settings(settings: SettingsSchema, db: Session = Depends(get_db))
     bc_connected = False
     counts = {}
     error_msg = None
-    
+
     # Check if BigCommerce credentials are provided and not placeholders
     has_bc = (
-        settings.bc_store_hash and 
+        settings.bc_store_hash and
         settings.bc_store_hash.strip() != "placeholder" and
-        settings.bc_client_id and 
+        settings.bc_client_id and
         settings.bc_client_id.strip() != "placeholder" and
-        settings.bc_access_token and 
+        settings.bc_access_token and
         settings.bc_access_token.strip() != "placeholder"
     )
-    
+
     if has_bc:
         try:
             bc = BigCommerceService(
@@ -980,12 +1002,12 @@ async def test_settings(settings: SettingsSchema, db: Session = Depends(get_db))
 
     # Check if Shopify credentials are provided and not placeholders
     has_sf = (
-        settings.sf_store_name and 
+        settings.sf_store_name and
         settings.sf_store_name.strip() != "placeholder" and
-        settings.sf_access_token and 
+        settings.sf_access_token and
         settings.sf_access_token.strip() != "placeholder"
     )
-    
+
     sf_connected = False
     if has_sf:
         try:
@@ -1163,17 +1185,17 @@ async def shopify_auth(
         ConnectionModel.project_id == project_id,
         ConnectionModel.platform == "shopify"
     ).first()
-    
+
     # Determine store: from query param, then from connection, then error
     store = None
     if shop:
         store = clean_shopify_store_name(shop)
     elif conn and conn.sf_store_name:
         store = clean_shopify_store_name(conn.sf_store_name)
-    
+
     if not store or not store.endswith(".myshopify.com"):
         raise HTTPException(
-            status_code=400, 
+            status_code=400,
             detail="Shopify store name is required. Please enter your store name (e.g., my-store.myshopify.com) before connecting via OAuth."
         )
 
@@ -1210,7 +1232,7 @@ async def shopify_callback(
     # Parse state to determine flow type
     parts = state.split("|")
     is_install_flow = parts[0] == "install"
-    
+
     if is_install_flow:
         # Install flow: state = "install|shop_domain|nonce"
         # We need to create a project for the new store
@@ -1259,7 +1281,7 @@ async def shopify_callback(
             ConnectionModel.platform == "shopify",
             ConnectionModel.sf_store_name == store_name
         ).first()
-        
+
         if existing_conn:
             # Update existing connection with new token
             project_id = existing_conn.project_id
@@ -1320,7 +1342,7 @@ async def shopify_callback(
         ConnectionModel.project_id == project_id,
         ConnectionModel.platform == "shopify"
     ).first()
-    
+
     if not conn:
         conn = ConnectionModel(
             project_id=project_id,
@@ -1390,7 +1412,7 @@ async def export_project_csv(project_id: int, db: Session = Depends(get_db)):
 
     for p in products:
         cats = ",".join(str(c) for c in p.get("categories", []))
-        
+
         images_list = p.get("images", [])
         image_urls = []
         for img in images_list:
@@ -1398,7 +1420,7 @@ async def export_project_csv(project_id: int, db: Session = Depends(get_db)):
             if url:
                 image_urls.append(url)
         images_str = ",".join(image_urls)
-        
+
         variants_list = p.get("variants", [])
         variant_skus = []
         for var in variants_list:
@@ -1406,7 +1428,7 @@ async def export_project_csv(project_id: int, db: Session = Depends(get_db)):
             if v_sku:
                 variant_skus.append(v_sku)
         variants_str = ",".join(variant_skus)
-        
+
         custom_fields_list = p.get("custom_fields", [])
         custom_fields_strs = []
         for cf in custom_fields_list:
@@ -1441,14 +1463,14 @@ async def export_project_csv(project_id: int, db: Session = Depends(get_db)):
 
     output.seek(0)
     csv_data = output.getvalue()
-    
+
     project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     proj_name = "project"
     if project and project.project_name:
         proj_name = "".join(c for c in project.project_name if c.isalnum() or c in (' ', '_', '-')).strip().replace(' ', '_')
-    
+
     filename = f"{proj_name}_bigcommerce_products.csv"
-    
+
     return StreamingResponse(
         io.BytesIO(csv_data.encode('utf-8')),
         media_type="text/csv",
@@ -1456,21 +1478,28 @@ async def export_project_csv(project_id: int, db: Session = Depends(get_db)):
     )
 
 
-# --- Serving Frontend (Production) ---
+# --- Serving Frontend (built React app) ---
 
-FRONTEND_DIST = "frontend/dist"
+FRONTEND_DIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend", "dist")
 
-if os.path.exists(FRONTEND_DIST):
-    app.mount("/assets", StaticFiles(directory=f"{FRONTEND_DIST}/assets"), name="assets")
-    
+if os.path.exists(os.path.join(FRONTEND_DIST, "index.html")):
+    app.mount("/assets", StaticFiles(directory=os.path.join(FRONTEND_DIST, "assets")), name="assets")
+
     @app.get("/{rest_of_path:path}")
     def serve_frontend(rest_of_path: str):
-        # Serve index.html for root and client routes
-        index_file = os.path.join(FRONTEND_DIST, "index.html")
         if rest_of_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API route not found.")
-        return FileResponse(index_file)
+        # Real files in the build (favicon.svg, icons.svg, ...) are served as they are;
+        # every other path is a page of the app, so it gets index.html.
+        candidate = os.path.normpath(os.path.join(FRONTEND_DIST, rest_of_path))
+        if rest_of_path and candidate.startswith(FRONTEND_DIST) and os.path.isfile(candidate):
+            return FileResponse(candidate)
+        return FileResponse(os.path.join(FRONTEND_DIST, "index.html"))
 else:
     @app.get("/")
     def read_root():
-        return {"message": "FastAPI is running. Frontend has not been built yet."}
+        return HTMLResponse(
+            "<h1>The API is running, but the web app has not been built yet.</h1>"
+            "<p>Run <code>start_platform.bat</code>, or <code>npm install</code> then "
+            "<code>npm run build</code> inside the <code>frontend</code> folder, and reload.</p>"
+        )

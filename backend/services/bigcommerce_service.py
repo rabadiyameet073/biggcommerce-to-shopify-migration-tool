@@ -1,3 +1,4 @@
+import asyncio
 import httpx
 import logging
 from typing import Dict, List, Optional
@@ -17,12 +18,27 @@ class BigCommerceService:
             "Content-Type": "application/json"
         }
 
+    async def _get(self, client, url, **kwargs):
+        """GET with retry when BigCommerce rate-limits (429) or has a temporary error (5xx)."""
+        res = None
+        for attempt in range(5):
+            res = await client.get(url, **kwargs)
+            if res.status_code == 429 or res.status_code >= 500:
+                try:
+                    wait = int(res.headers.get("X-Rate-Limit-Time-Reset-Ms", "2000")) / 1000
+                except ValueError:
+                    wait = 2.0
+                await asyncio.sleep(min(max(wait, 1.0), 30.0))
+                continue
+            return res
+        return res
+
     async def test_connection(self) -> bool:
         """Test API credentials against a lightweight catalog endpoint."""
         url = f"{self.base_url}/v3/catalog/products?limit=1"
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 return res.status_code == 200
         except Exception as e:
             logger.error(f"BigCommerce connection failed: {e}")
@@ -43,7 +59,7 @@ class BigCommerceService:
         async with httpx.AsyncClient(timeout=15.0) as client:
             # 1. Products
             try:
-                res = await client.get(f"{self.base_url}/v3/catalog/products?limit=1", headers=self.headers)
+                res = await self._get(client, f"{self.base_url}/v3/catalog/products?limit=1", headers=self.headers)
                 if res.status_code == 200:
                     counts["products"] = res.json().get("meta", {}).get("pagination", {}).get("total", 0)
             except Exception as e:
@@ -51,7 +67,7 @@ class BigCommerceService:
 
             # 2. Categories
             try:
-                res = await client.get(f"{self.base_url}/v3/catalog/categories?limit=1", headers=self.headers)
+                res = await self._get(client, f"{self.base_url}/v3/catalog/categories?limit=1", headers=self.headers)
                 if res.status_code == 200:
                     counts["categories"] = res.json().get("meta", {}).get("pagination", {}).get("total", 0)
             except Exception as e:
@@ -59,7 +75,7 @@ class BigCommerceService:
 
             # 3. Brands
             try:
-                res = await client.get(f"{self.base_url}/v3/catalog/brands?limit=1", headers=self.headers)
+                res = await self._get(client, f"{self.base_url}/v3/catalog/brands?limit=1", headers=self.headers)
                 if res.status_code == 200:
                     counts["brands"] = res.json().get("meta", {}).get("pagination", {}).get("total", 0)
             except Exception as e:
@@ -67,7 +83,7 @@ class BigCommerceService:
 
             # 4. Customers
             try:
-                res = await client.get(f"{self.base_url}/v3/customers?limit=1", headers=self.headers)
+                res = await self._get(client, f"{self.base_url}/v3/customers?limit=1", headers=self.headers)
                 if res.status_code == 200:
                     counts["customers"] = res.json().get("meta", {}).get("pagination", {}).get("total", 0)
             except Exception as e:
@@ -75,7 +91,7 @@ class BigCommerceService:
 
             # 5. Orders (V2)
             try:
-                res = await client.get(f"{self.base_url}/v2/orders/count", headers=self.headers)
+                res = await self._get(client, f"{self.base_url}/v2/orders/count", headers=self.headers)
                 if res.status_code == 200:
                     counts["orders"] = res.json().get("count", 0)
             except Exception as e:
@@ -83,7 +99,7 @@ class BigCommerceService:
 
             # 6. Variants (for product_variants and inventory)
             try:
-                res = await client.get(f"{self.base_url}/v3/catalog/variants?limit=1", headers=self.headers)
+                res = await self._get(client, f"{self.base_url}/v3/catalog/variants?limit=1", headers=self.headers)
                 if res.status_code == 200:
                     var_count = res.json().get("meta", {}).get("pagination", {}).get("total", 0)
                     counts["product_variants"] = var_count
@@ -101,7 +117,7 @@ class BigCommerceService:
         async with httpx.AsyncClient(timeout=20.0) as client:
             while True:
                 url = f"{self.base_url}/v3/catalog/categories?page={page}&limit={limit}"
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code != 200:
                     break
                 data = res.json().get("data", [])
@@ -121,7 +137,7 @@ class BigCommerceService:
         async with httpx.AsyncClient(timeout=20.0) as client:
             while True:
                 url = f"{self.base_url}/v3/catalog/brands?page={page}&limit={limit}"
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code != 200:
                     break
                 data = res.json().get("data", [])
@@ -142,7 +158,7 @@ class BigCommerceService:
             while True:
                 # include images and variants
                 url = f"{self.base_url}/v3/catalog/products?page={page}&limit={limit}&include=images,variants,custom_fields"
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code != 200:
                     logger.error(f"Error getting products page {page}: {res.text}")
                     break
@@ -163,7 +179,7 @@ class BigCommerceService:
         async with httpx.AsyncClient(timeout=20.0) as client:
             while True:
                 url = f"{self.base_url}/v3/customers?page={page}&limit={limit}"
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code != 200:
                     break
                 data = res.json().get("data", [])
@@ -173,7 +189,7 @@ class BigCommerceService:
                 # Fetch customer address details for each if they exist
                 for customer in data:
                     customer_id = customer.get("id")
-                    addr_res = await client.get(f"{self.base_url}/v3/customers/addresses?customer_id:in={customer_id}", headers=self.headers)
+                    addr_res = await self._get(client, f"{self.base_url}/v3/customers/addresses?customer_id:in={customer_id}", headers=self.headers)
                     if addr_res.status_code == 200:
                         customer["addresses"] = addr_res.json().get("data", [])
                     else:
@@ -193,7 +209,7 @@ class BigCommerceService:
         async with httpx.AsyncClient(timeout=20.0) as client:
             while True:
                 url = f"{self.base_url}/v2/orders?page={page}&limit={limit}"
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code != 200:
                     break
                 data = res.json()
@@ -203,7 +219,7 @@ class BigCommerceService:
                 # For each order, fetch items
                 for order in data:
                     order_id = order.get("id")
-                    items_res = await client.get(f"{self.base_url}/v2/orders/{order_id}/products", headers=self.headers)
+                    items_res = await self._get(client, f"{self.base_url}/v2/orders/{order_id}/products", headers=self.headers)
                     if items_res.status_code == 200:
                         order["products"] = items_res.json()
                     else:
@@ -222,7 +238,7 @@ class BigCommerceService:
         url = f"{self.base_url}/v3/catalog/products?page={page}&limit={limit}&include=images,variants"
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code == 200:
                     body = res.json()
                     pagination = body.get("meta", {}).get("pagination", {})
@@ -259,7 +275,7 @@ class BigCommerceService:
         url = f"{self.base_url}/v3/catalog/categories?page={page}&limit={limit}"
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code == 200:
                     body = res.json()
                     pagination = body.get("meta", {}).get("pagination", {})
@@ -288,7 +304,7 @@ class BigCommerceService:
         url = f"{self.base_url}/v3/catalog/brands?page={page}&limit={limit}"
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code == 200:
                     body = res.json()
                     pagination = body.get("meta", {}).get("pagination", {})
@@ -314,7 +330,7 @@ class BigCommerceService:
         url = f"{self.base_url}/v3/customers?page={page}&limit={limit}"
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code == 200:
                     body = res.json()
                     pagination = body.get("meta", {}).get("pagination", {})
@@ -344,13 +360,13 @@ class BigCommerceService:
         url = f"{self.base_url}/v2/orders?page={page}&limit={limit}"
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code == 200:
                     data = res.json()
                     if not isinstance(data, list):
                         return {"data": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
                     # Get total from count endpoint
-                    count_res = await client.get(f"{self.base_url}/v2/orders/count", headers=self.headers)
+                    count_res = await self._get(client, f"{self.base_url}/v2/orders/count", headers=self.headers)
                     total = count_res.json().get("count", 0) if count_res.status_code == 200 else len(data)
                     total_pages = max(1, (total + limit - 1) // limit)
                     preview_items = []
@@ -381,7 +397,7 @@ class BigCommerceService:
         url = f"{self.base_url}/v3/catalog/variants?page={page}&limit={limit}"
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code == 200:
                     body = res.json()
                     pagination = body.get("meta", {}).get("pagination", {})
@@ -409,7 +425,7 @@ class BigCommerceService:
         url = f"{self.base_url}/v3/catalog/variants?page={page}&limit={limit}"
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                res = await client.get(url, headers=self.headers)
+                res = await self._get(client, url, headers=self.headers)
                 if res.status_code == 200:
                     body = res.json()
                     pagination = body.get("meta", {}).get("pagination", {})
