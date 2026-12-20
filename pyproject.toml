@@ -1,0 +1,39 @@
+[project]
+name = "storemigrate"
+version = "2.0.0"
+description = "Multi-merchant BigCommerce to Shopify migration service (FastAPI + MongoDB + Vercel Queues)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.168.3",
+    "starlette==1.11.2",
+    "pydantic==2.14.4",
+    "email-validator==2.4.0",
+    "httpx==0.29.0",
+    "pymongo==4.20.3",
+    "dnspython==2.9.2",
+    "argon2-cffi==25.1.0",
+    "cryptography==51.0.1",
+    "vercel-queue==0.11.5",
+    "python-dotenv==1.2.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "uvicorn==0.58.0",
+    "mongomock==4.3.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+]
+
+# Vercel: the FastAPI app is the single Python entrypoint for /api/*.
+[tool.vercel]
+entrypoint = "backend.main:app"
+
+# Vercel Queues push subscriber: compiled into a private, queue-triggered function.
+[[tool.vercel.subscribers]]
+entrypoint = "backend.worker.queue_worker"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
