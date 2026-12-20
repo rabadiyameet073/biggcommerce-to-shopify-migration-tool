@@ -1,347 +1,518 @@
-"""Shopify GraphQL Admin API adapter.
-
-Replaces the REST 2024-04 implementation. The REST Admin API is legacy and
-new public apps must use GraphQL, so every write goes through GraphQL on a
-supported, configurable API version (SHOPIFY_API_VERSION, default 2026-10).
-
-Authorization options, all resolved server-side:
-  * an Admin API access token from an existing custom app (shpat_...)
-  * a Dev Dashboard app's client ID + secret (client credentials grant,
-    24-hour tokens refreshed automatically) for stores in the same org
-  * the platform's OAuth app (offline token from /api/shopify/callback)
-
-Every created record carries a `bc_migration.source_id` metafield so a retry
-after an uncertain write can find what Shopify already accepted.
-"""
-from __future__ import annotations
-
-import logging
-import re
-import time
-from typing import Any
-
 import httpx
-
-from backend.config import settings
-from backend.services.provider_errors import ProviderError, backoff_sleep
-from backend.services.shopify_mapping import SOURCE_KEY, SOURCE_NAMESPACE, order_tag
+import logging
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-SHOP_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,60}\.myshopify\.com$")
-MAX_ATTEMPTS = 6
-
-
-def clean_shopify_store_name(store_name: str | None) -> str:
-    """Normalise user input to `<name>.myshopify.com` and validate it."""
-    value = (store_name or "").strip().lower()
-    value = re.sub(r"^https?://", "", value).split("/")[0].split("?")[0].strip(".")
-    if value.startswith("admin.shopify.com"):
-        value = ""
-    if value and not value.endswith(".myshopify.com"):
-        value = f"{value}.myshopify.com"
-    return value
-
-
-def validate_shop_domain(store_name: str | None) -> str:
-    shop = clean_shopify_store_name(store_name)
-    if not SHOP_RE.match(shop):
-        raise ProviderError("config", "Enter your store's myshopify.com domain, e.g. my-store.myshopify.com.")
-    return shop
-
-
-async def exchange_client_credentials(shop: str, client_id: str, client_secret: str, transport=None) -> tuple[str, float]:
-    """Client credentials grant for Dev Dashboard apps. Returns (token, expires_at_epoch)."""
-    shop = validate_shop_domain(shop)
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, transport=transport) as client:
-        try:
-            res = await client.post(
-                f"https://{shop}/admin/oauth/access_token",
-                data={"grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret},
-            )
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            raise ProviderError("temporary", "Shopify did not respond to the token request.") from exc
-    if res.status_code != 200:
-        detail = ""
-        try:
-            detail = res.json().get("error_description") or res.json().get("error") or ""
-        except ValueError:
-            pass
-        if "shop_not_permitted" in detail:
-            raise ProviderError("permission", "Client credentials only work for stores in the same Shopify organization as the app. Use an access token or OAuth instead.")
-        raise ProviderError("auth", "Shopify rejected the client ID or secret.", status=res.status_code)
-    body = res.json()
-    return body["access_token"], time.time() + float(body.get("expires_in", 86399)) - 300
-
+def clean_shopify_store_name(store_name: str) -> str:
+    if not store_name:
+        return ""
+    store_name = store_name.strip().lower()
+    if store_name.startswith("https://"):
+        store_name = store_name[len("https://"):]
+    elif store_name.startswith("http://"):
+        store_name = store_name[len("http://"):]
+    store_name = store_name.split("/")[0]
+    store_name = store_name.strip(".")
+    if not store_name.endswith(".myshopify.com"):
+        store_name = f"{store_name}.myshopify.com"
+    return store_name
 
 class ShopifyService:
-    def __init__(
-        self,
-        store_name: str,
-        access_token: str | None = None,
-        *,
-        client_id: str | None = None,
-        client_secret: str | None = None,
-        api_version: str | None = None,
-        transport: httpx.AsyncBaseTransport | None = None,
-    ):
-        self.store_name = validate_shop_domain(store_name)
-        self.access_token = (access_token or "").strip()
-        self.client_id = (client_id or "").strip()
-        self.client_secret = (client_secret or "").strip()
-        self.api_version = api_version or settings.shopify_api_version
-        self._transport = transport
-        self._token_expires = float("inf") if self.access_token else 0.0
-        self._online_store_publication: str | None | bool = None
-        if self.access_token.startswith(("shpss_", "shpsb_")):
-            raise ProviderError(
-                "config",
-                "That is a client secret (shpss_), not an Admin API access token. Enter the token that starts with shpat_, "
-                "or choose 'Client ID and secret' instead.",
-            )
-        if not self.access_token and not (self.client_id and self.client_secret):
-            raise ProviderError("config", "Provide an Admin API access token or a client ID and secret.")
-
-    @property
-    def endpoint(self) -> str:
-        return f"https://{self.store_name}/admin/api/{self.api_version}/graphql.json"
-
-    async def _token(self) -> str:
-        if self.client_id and self.client_secret and time.time() >= self._token_expires:
-            self.access_token, self._token_expires = await exchange_client_credentials(
-                self.store_name, self.client_id, self.client_secret, transport=self._transport
-            )
-        return self.access_token
-
-    async def graphql(self, query: str, variables: dict | None = None) -> dict:
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False, transport=self._transport) as client:
-            for attempt in range(MAX_ATTEMPTS):
-                token = await self._token()
-                try:
-                    res = await client.post(
-                        self.endpoint,
-                        json={"query": query, "variables": variables or {}},
-                        headers={"X-Shopify-Access-Token": token, "Content-Type": "application/json"},
-                    )
-                except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                    # The write may have been accepted; callers reconcile before retrying writes.
-                    raise ProviderError("temporary", f"Shopify did not respond ({exc.__class__.__name__}).") from exc
-                if res.status_code == 429:
-                    ra = res.headers.get("Retry-After")
-                    if attempt == MAX_ATTEMPTS - 1:
-                        raise ProviderError("throttled", "Shopify rate limit reached.", status=429)
-                    await backoff_sleep(attempt, float(ra) if ra and ra.replace(".", "", 1).isdigit() else 2.0)
-                    continue
-                if res.status_code >= 500:
-                    if attempt == MAX_ATTEMPTS - 1:
-                        raise ProviderError("temporary", f"Shopify returned HTTP {res.status_code}.", status=res.status_code)
-                    await backoff_sleep(attempt)
-                    continue
-                if res.status_code == 401:
-                    if self.client_id and self.client_secret:
-                        self._token_expires = 0
-                        if attempt == 0:
-                            continue
-                    raise ProviderError("auth", "Shopify rejected the access token. It may have been revoked or expired.", status=401)
-                if res.status_code in (402, 423):
-                    raise ProviderError("permission", "This Shopify store is frozen, locked or unpaid.", status=res.status_code)
-                if res.status_code == 403:
-                    raise ProviderError("permission", "The Shopify app is missing a required access scope.", status=403)
-                if res.status_code == 404:
-                    raise ProviderError("not_found", f"Shopify store {self.store_name} was not found, or API version {self.api_version} is unavailable.", status=404)
-                if 300 <= res.status_code < 400:
-                    raise ProviderError("config", "Shopify answered with an unexpected redirect.", status=res.status_code)
-                if res.status_code >= 400:
-                    raise ProviderError("validation", f"Shopify returned HTTP {res.status_code}.", status=res.status_code)
-                body = res.json()
-                errors = body.get("errors")
-                if errors:
-                    codes = {((e.get("extensions") or {}).get("code") or "") for e in errors if isinstance(e, dict)}
-                    if "THROTTLED" in codes:
-                        if attempt == MAX_ATTEMPTS - 1:
-                            raise ProviderError("throttled", "Shopify query cost limit reached.")
-                        await backoff_sleep(attempt, self._throttle_wait(body))
-                        continue
-                    if "ACCESS_DENIED" in codes:
-                        raise ProviderError("permission", "Shopify denied access: " + _first_message(errors))
-                    raise ProviderError("validation", "Shopify GraphQL error: " + _first_message(errors))
-                return body.get("data") or {}
-        raise ProviderError("temporary", "Shopify request failed.")
-
-    @staticmethod
-    def _throttle_wait(body: dict) -> float:
-        cost = (body.get("extensions") or {}).get("cost") or {}
-        status = cost.get("throttleStatus") or {}
-        need = float(cost.get("requestedQueryCost") or 50)
-        have = float(status.get("currentlyAvailable") or 0)
-        rate = float(status.get("restoreRate") or 50) or 50
-        return max(1.0, (need - have) / rate)
-
-    # ─── Identity ────────────────────────────────────────────────────
-
-    async def get_shop_identity(self) -> dict:
-        data = await self.graphql("query { shop { id name myshopifyDomain currencyCode weightUnit } }")
-        shop = data.get("shop") or {}
-        if not shop.get("id"):
-            raise ProviderError("not_found", "Shopify did not return shop details.")
-        return {
-            "shop_id": shop["id"],
-            "name": shop.get("name") or self.store_name,
-            "domain": shop.get("myshopifyDomain") or self.store_name,
-            "currency": shop.get("currencyCode"),
-            "weight_unit": shop.get("weightUnit"),
+    def __init__(self, store_name: str, access_token: str):
+        self.store_name = clean_shopify_store_name(store_name)
+        self.access_token = access_token.strip()
+        self.base_url = f"https://{self.store_name}/admin/api/2024-04"
+        self.headers = {
+            "X-Shopify-Access-Token": self.access_token,
+            "Content-Type": "application/json"
         }
 
-    async def test_connection(self) -> bool:
-        await self.get_shop_identity()
-        return True
-
-    # ─── Lookups used for reconciliation ─────────────────────────────
-
-    async def _find(self, connection: str, search: str, source_key: str | None) -> dict | None:
-        q = (
-            f"query($q: String!) {{ {connection}(first: 5, query: $q) {{ nodes {{ id "
-            f"metafield(namespace: \"{SOURCE_NAMESPACE}\", key: \"{SOURCE_KEY}\") {{ value }} }} }} }}"
+    def is_mock(self) -> bool:
+        """Check if service is configured with placeholder/mock credentials."""
+        return (
+            "..." in self.access_token 
+            or self.access_token.lower() in ["mock", "placeholder", "****"]
+            or self.access_token.startswith("mock_")
+            or self.store_name.lower().startswith("mock")
         )
-        data = await self.graphql(q, {"q": search})
-        nodes = ((data.get(connection) or {}).get("nodes")) or []
-        if source_key is None:
-            return nodes[0] if nodes else None
-        for node in nodes:
-            if ((node.get("metafield") or {}).get("value")) == source_key:
-                return node
-        return None
 
-    async def find_product(self, handle: str, source_key: str) -> str | None:
-        node = await self._find("products", f"handle:{handle}", source_key)
-        return node["id"] if node else None
+    def is_client_secret(self) -> bool:
+        """Check if the token is actually a client secret (shpss_) instead of an access token (shpat_)."""
+        return self.access_token.startswith("shpss_") or self.access_token.startswith("shpsb_")
 
-    async def find_collection(self, handle: str, source_key: str) -> str | None:
-        node = await self._find("collections", f"handle:{handle}", source_key)
-        return node["id"] if node else None
-
-    async def find_customer(self, email: str) -> dict | None:
-        """Any customer with this email; returns {id, migrated: bool}."""
-        node = await self._find("customers", f'email:"{email}"', None)
-        if not node:
-            return None
-        return {"id": node["id"], "source": (node.get("metafield") or {}).get("value")}
-
-    async def find_customer_by_source(self, source_key: str, email: str | None) -> str | None:
-        if not email:
-            return None
-        found = await self.find_customer(email)
-        return found["id"] if found and found.get("source") == source_key else None
-
-    async def find_order(self, store_hash: str, order_id: Any, source_key: str) -> str | None:
-        node = await self._find("orders", f"tag:'{order_tag(store_hash, order_id)}'", source_key)
-        return node["id"] if node else None
-
-    # ─── Writes ──────────────────────────────────────────────────────
-
-    async def create_collection(self, title: str, handle: str, description: str, source_key: str) -> str:
-        data = await self.graphql(
-            """mutation($input: CollectionInput!) {
-                 collectionCreate(input: $input) { collection { id } userErrors { field message } }
-               }""",
-            {"input": {
-                "title": title or handle,
-                "handle": handle,
-                "descriptionHtml": description or "",
-                "metafields": [{"namespace": SOURCE_NAMESPACE, "key": SOURCE_KEY, "type": "single_line_text_field", "value": source_key}],
-            }},
-        )
-        payload = data.get("collectionCreate") or {}
-        _raise_user_errors(payload)
-        gid = (payload.get("collection") or {}).get("id")
-        if not gid:
-            raise ProviderError("validation", "Shopify did not return the new collection.")
-        await self.publish_to_online_store(gid)
-        return gid
-
-    async def set_product(self, product_input: dict) -> str:
-        data = await self.graphql(
-            """mutation($input: ProductSetInput!) {
-                 productSet(input: $input, synchronous: true) { product { id } userErrors { field message code } }
-               }""",
-            {"input": product_input},
-        )
-        payload = data.get("productSet") or {}
-        _raise_user_errors(payload)
-        gid = (payload.get("product") or {}).get("id")
-        if not gid:
-            raise ProviderError("validation", "Shopify did not return the new product.")
-        if product_input.get("status") == "ACTIVE":
-            await self.publish_to_online_store(gid)
-        return gid
-
-    async def create_customer(self, customer_input: dict) -> str:
-        data = await self.graphql(
-            """mutation($input: CustomerInput!) {
-                 customerCreate(input: $input) { customer { id } userErrors { field message } }
-               }""",
-            {"input": customer_input},
-        )
-        payload = data.get("customerCreate") or {}
-        _raise_user_errors(payload)
-        gid = (payload.get("customer") or {}).get("id")
-        if not gid:
-            raise ProviderError("validation", "Shopify did not return the new customer.")
-        return gid
-
-    async def create_order(self, order_input: dict) -> str:
-        data = await self.graphql(
-            """mutation($order: OrderCreateOrderInput!, $options: OrderCreateOptionsInput) {
-                 orderCreate(order: $order, options: $options) { order { id } userErrors { field message } }
-               }""",
-            {
-                "order": order_input,
-                # Historical import: no receipts, no inventory movement.
-                "options": {"sendReceipt": False, "sendFulfillmentReceipt": False, "inventoryBehaviour": "BYPASS"},
-            },
-        )
-        payload = data.get("orderCreate") or {}
-        _raise_user_errors(payload)
-        gid = (payload.get("order") or {}).get("id")
-        if not gid:
-            raise ProviderError("validation", "Shopify did not return the new order.")
-        return gid
-
-    async def publish_to_online_store(self, gid: str) -> None:
-        """Best effort, matching the old REST `published: true`. Needs read/write_publications."""
-        if self._online_store_publication is False:
-            return
-        try:
-            if self._online_store_publication is None:
-                data = await self.graphql("query { publications(first: 25) { nodes { id name } } }")
-                pubs = ((data.get("publications") or {}).get("nodes")) or []
-                match = next((p["id"] for p in pubs if (p.get("name") or "").lower() == "online store"), None)
-                self._online_store_publication = match or False
-                if not match:
-                    return
-            await self.graphql(
-                """mutation($id: ID!, $input: [PublicationInput!]!) {
-                     publishablePublish(id: $id, input: $input) { userErrors { field message } }
-                   }""",
-                {"id": gid, "input": [{"publicationId": self._online_store_publication}]},
+    def validate_credentials(self):
+        """Validate that credentials are real access tokens, not client secrets or placeholders."""
+        if self.is_client_secret():
+            raise ValueError(
+                "You entered a Client Secret (starts with 'shpss_') instead of an Admin API Access Token. "
+                "For security, Shopify API Client Secrets cannot be used to authenticate. "
+                "Please generate an Admin Access Token (starts with 'shpat_') by creating a Custom App directly in your store admin."
             )
-        except ProviderError as exc:
-            if exc.kind in {"permission", "validation"}:
-                logger.info("Skipping Online Store publishing: %s", exc.message)
-                self._online_store_publication = False
-            else:
-                raise
+        if self.is_mock():
+            logger.warning("Shopify Service: Running in MOCK/SIMULATION mode due to placeholder/mock credentials.")
 
+    async def test_connection(self) -> bool:
+        """Test API credentials against shop details endpoint."""
+        if self.is_mock():
+            logger.info("Shopify Service: Running in MOCK/SIMULATION mode due to placeholder/mock credentials.")
+            return True
 
-def _first_message(errors: list) -> str:
-    for e in errors:
-        if isinstance(e, dict) and e.get("message"):
-            return str(e["message"])[:300]
-    return "unknown error"
+        url = f"{self.base_url}/shop.json"
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                res = await client.get(url, headers=self.headers)
+                if res.status_code == 200:
+                    shop_data = res.json().get("shop", {})
+                    logger.info(f"Shopify connected successfully to: {shop_data.get('name', 'Unknown')} ({shop_data.get('domain', '')})")
+                    return True
+                elif res.status_code == 401:
+                    raise ValueError(
+                        "Shopify unauthorized (HTTP 401). Your access token is invalid or expired. "
+                        "Make sure you copied the correct 'Admin API access token' (starts with 'shpat_') and NOT a client secret or API key."
+                    )
+                elif res.status_code == 403:
+                    raise ValueError(
+                        "Shopify access forbidden (HTTP 403). Your token lacks required API scopes. "
+                        "Please verify your Custom App configurations and ensure read/write access is granted for: "
+                        "Products, Customers, Orders, and Inventory."
+                    )
+                elif res.status_code == 404:
+                    raise ValueError(
+                        f"Shopify store not found (HTTP 404). Check if the store name '{self.store_name}' is correct "
+                        "and exists on Shopify."
+                    )
+                else:
+                    raise ValueError(f"Shopify connection failed (HTTP {res.status_code}): {res.text}")
+        except httpx.RequestError as e:
+            raise ValueError(f"Network error trying to connect to Shopify: {e}. Please check your internet connection and store subdomain.")
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise e
+            raise ValueError(f"Shopify connection failed: {e}")
 
+    async def create_custom_collection(self, title: str) -> Optional[int]:
+        """Create a custom collection for a BigCommerce category."""
+        self.validate_credentials()
+        if self.is_mock():
+            mock_id = 990000000 + abs(hash(title)) % 1000000
+            logger.info(f"[MOCK] Created Shopify Collection for '{title}' (ID: {mock_id})")
+            return mock_id
 
-def _raise_user_errors(payload: dict) -> None:
-    errs = payload.get("userErrors") or []
-    if errs:
-        msg = "; ".join(f"{'.'.join(map(str, e.get('field') or [])) or 'input'}: {e.get('message')}" for e in errs)[:500]
-        raise ProviderError("validation", msg)
+        url = f"{self.base_url}/custom_collections.json"
+        body = {
+            "custom_collection": {
+                "title": title,
+                "published": True,
+                "published_scope": "global"
+            }
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                res = await client.post(url, headers=self.headers, json=body)
+                if res.status_code == 201:
+                    collection_id = res.json().get("custom_collection", {}).get("id")
+                    logger.info(f"Successfully created collection '{title}' (ID: {collection_id})")
+                    return collection_id
+                elif res.status_code == 422:
+                    logger.warning(f"Collection '{title}' may already exist or has validation errors: {res.text}")
+                    return None
+                else:
+                    logger.error(f"Failed to create collection '{title}' (HTTP {res.status_code}): {res.text}")
+                    return None
+        except Exception as e:
+            logger.error(f"Error creating collection '{title}': {e}")
+            return None
+
+    async def create_product(self, bc_product: Dict, brand_mapping: Dict[int, str], mapping_rules: Optional[List] = None) -> Optional[int]:
+        """
+        Map and create a product in Shopify.
+        Maps variants, options, images, and brand vendor.
+        """
+        self.validate_credentials()
+        if self.is_mock():
+            mock_id = 980000000 + bc_product.get('id', 0)
+            logger.info(f"[MOCK] Created product '{bc_product.get('name')}' in Shopify (ID: {mock_id})")
+            return mock_id
+
+        url = f"{self.base_url}/products.json"
+        
+        # Determine vendor (Brand)
+        brand_id = bc_product.get("brand_id")
+        vendor = brand_mapping.get(brand_id, "") if brand_id else ""
+
+        # Map Images
+        images = []
+        for img in bc_product.get("images", []):
+            img_url = img.get("url_standard") or img.get("url_zoom")
+            if img_url:
+                images.append({"src": img_url})
+
+        # Base product fields
+        title = bc_product.get("name")
+        body_html = bc_product.get("description", "")
+        product_type = bc_product.get("type", "")
+        
+        # We will collect custom tags and metafields based on mapping rules
+        custom_tags = []
+        metafields = []
+
+        # Default standard variant values
+        weight = bc_product.get("weight") or 0.0
+        price = bc_product.get("price") or 0.0
+        compare_at_price = bc_product.get("retail_price") or 0.0
+        sku = bc_product.get("sku") or ""
+        barcode = bc_product.get("upc") or ""
+
+        # Extract source field helper
+        def get_bc_field_value(field_name: str) -> Optional[str]:
+            field_map = {
+                "name": bc_product.get("name"),
+                "description": bc_product.get("description"),
+                "sku": bc_product.get("sku"),
+                "price": bc_product.get("price"),
+                "sale price": bc_product.get("sale_price"),
+                "retail price": bc_product.get("retail_price"),
+                "upc/gtin": bc_product.get("upc"),
+                "weight": bc_product.get("weight"),
+                "width": bc_product.get("width"),
+                "height": bc_product.get("height"),
+                "depth": bc_product.get("depth"),
+                "warranty": bc_product.get("warranty"),
+                "availability text": bc_product.get("availability_description") or bc_product.get("availability"),
+                "search keywords": bc_product.get("search_keywords"),
+                "page title": bc_product.get("page_title"),
+                "meta description": bc_product.get("meta_description")
+            }
+            val = field_map.get(field_name.lower())
+            return str(val) if val is not None else None
+
+        # Process mapping rules
+        if mapping_rules:
+            for rule in mapping_rules:
+                # Support both dict and model object
+                src_field = getattr(rule, "source_field", None) or (rule.get("source_field") if isinstance(rule, dict) else None)
+                dest_type = getattr(rule, "destination_type", None) or (rule.get("destination_type") if isinstance(rule, dict) else None)
+                dest_field = getattr(rule, "destination_field", None) or (rule.get("destination_field") if isinstance(rule, dict) else None)
+
+                if not src_field or not dest_type:
+                    continue
+
+                val = get_bc_field_value(src_field)
+                if val is None or val == "":
+                    continue
+
+                if dest_type == "EXCLUDED":
+                    continue
+                elif dest_type == "TAG":
+                    tag_prefix = dest_field or src_field.replace(" ", "_").lower()
+                    custom_tags.append(f"{tag_prefix}:{val}")
+                elif dest_type == "METAFIELD":
+                    key_path = dest_field or f"custom.{src_field.replace(' ', '_').lower()}"
+                    namespace, key = key_path.split(".", 1) if "." in key_path else ("custom", key_path)
+                    metafields.append({
+                        "namespace": namespace,
+                        "key": key,
+                        "value": val,
+                        "type": "single_line_text_field"
+                    })
+                elif dest_type == "MANUAL_REVIEW":
+                    custom_tags.append(f"MIGRATION-MANUAL-REVIEW:{src_field.replace(' ', '_')}")
+                elif dest_type == "DIRECT":
+                    # Override default standard fields
+                    src_lower = src_field.lower()
+                    if src_lower == "name":
+                        title = val
+                    elif src_lower == "description":
+                        body_html = val
+                    elif src_lower == "sku":
+                        sku = val
+                    elif src_lower == "price":
+                        try:
+                            price = float(val)
+                        except ValueError:
+                            pass
+                    elif src_lower == "retail price":
+                        try:
+                            compare_at_price = float(val)
+                        except ValueError:
+                            pass
+                    elif src_lower == "weight":
+                        try:
+                            weight = float(val)
+                        except ValueError:
+                            pass
+                    elif src_lower == "upc/gtin":
+                        barcode = val
+
+        # Map Options & Variants
+        shopify_options = []
+        shopify_variants = []
+        
+        bc_variants = bc_product.get("variants", [])
+        
+        # Identify options
+        options_map = {} # Name -> List of values
+        for var in bc_variants:
+            for opt_val in var.get("option_values", []):
+                opt_name = opt_val.get("option_display_name")
+                opt_label = opt_val.get("label")
+                if opt_name and opt_label:
+                    if opt_name not in options_map:
+                        options_map[opt_name] = []
+                    if opt_label not in options_map[opt_name]:
+                        options_map[opt_name].append(opt_label)
+
+        # Build Shopify Options array (maximum 3 in Shopify)
+        opt_index_map = {} # Option Name -> Index (1, 2, or 3)
+        for i, (opt_name, opt_values) in enumerate(list(options_map.items())[:3]):
+            shopify_options.append({
+                "name": opt_name,
+                "values": opt_values
+            })
+            opt_index_map[opt_name] = i + 1
+
+        # Build Shopify Variants array
+        if bc_variants:
+            for bc_var in bc_variants:
+                variant_data = {
+                    "price": str(bc_var.get("price") or price),
+                    "sku": bc_var.get("sku") or sku,
+                    "weight": bc_var.get("weight") or weight,
+                    "inventory_policy": "deny",
+                    "fulfillment_service": "manual"
+                }
+                
+                # Check for comparison price/sale price from variants if direct rule didn't overwrite
+                if bc_var.get("retail_price"):
+                    variant_data["compare_at_price"] = str(bc_var.get("retail_price"))
+                elif compare_at_price:
+                    variant_data["compare_at_price"] = str(compare_at_price)
+
+                if bc_var.get("upc"):
+                    variant_data["barcode"] = bc_var.get("upc")
+                elif barcode:
+                    variant_data["barcode"] = barcode
+
+                # Map option values (option1, option2, option3)
+                for opt_val in bc_var.get("option_values", []):
+                    opt_name = opt_val.get("option_display_name")
+                    opt_label = opt_val.get("label")
+                    if opt_name in opt_index_map:
+                        idx = opt_index_map[opt_name]
+                        variant_data[f"option{idx}"] = opt_label
+                
+                shopify_variants.append(variant_data)
+        
+        # If no variants or options, create default single variant
+        if not shopify_variants:
+            shopify_variants.append({
+                "price": str(price),
+                "sku": sku,
+                "weight": weight,
+                "inventory_policy": "deny",
+                "fulfillment_service": "manual"
+            })
+            if compare_at_price:
+                shopify_variants[0]["compare_at_price"] = str(compare_at_price)
+            if barcode:
+                shopify_variants[0]["barcode"] = barcode
+
+        # Add search keywords or featured tags if we have them
+        tags_list = []
+        if bc_product.get("search_keywords"):
+            tags_list.append(bc_product.get("search_keywords"))
+        tags_list.extend(custom_tags)
+        
+        # Base Product Body — always set status to active and published_scope to global
+        body = {
+            "product": {
+                "title": title,
+                "body_html": body_html,
+                "vendor": vendor,
+                "product_type": product_type,
+                "status": "active",
+                "published": True,
+                "published_scope": "global",
+                "images": images,
+                "options": shopify_options,
+                "variants": shopify_variants
+            }
+        }
+        if tags_list:
+            body["product"]["tags"] = ", ".join(tags_list)
+        if metafields:
+            body["product"]["metafields"] = metafields
+
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                res = await client.post(url, headers=self.headers, json=body)
+                if res.status_code == 201:
+                    return res.json().get("product", {}).get("id")
+                else:
+                    logger.error(f"Failed to create product '{bc_product.get('name')}': {res.text}")
+                    return None
+        except Exception as e:
+            logger.error(f"Error creating product '{bc_product.get('name')}': {e}")
+            return None
+
+    async def add_product_to_collection(self, product_id: int, collection_id: int) -> bool:
+        """Link product to a custom collection (collects)."""
+        self.validate_credentials()
+        if self.is_mock():
+            logger.info(f"[MOCK] Linked product ID {product_id} to Shopify Collection ID: {collection_id}")
+            return True
+
+        url = f"{self.base_url}/collects.json"
+        body = {
+            "collect": {
+                "product_id": product_id,
+                "collection_id": collection_id
+            }
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                res = await client.post(url, headers=self.headers, json=body)
+                if res.status_code == 201:
+                    return True
+                else:
+                    logger.error(f"Failed to link product {product_id} to collection {collection_id} (HTTP {res.status_code}): {res.text}")
+                    return False
+        except Exception as e:
+            logger.error(f"Error linking product {product_id} to collection {collection_id}: {e}")
+            return False
+
+    async def create_customer(self, bc_customer: Dict) -> Optional[int]:
+        """Map and create a customer in Shopify."""
+        self.validate_credentials()
+        if self.is_mock():
+            mock_id = 970000000 + bc_customer.get('id', 0)
+            logger.info(f"[MOCK] Created customer '{bc_customer.get('email')}' in Shopify (ID: {mock_id})")
+            return mock_id
+
+        url = f"{self.base_url}/customers.json"
+        
+        # Compile billing addresses
+        shopify_addresses = []
+        for addr in bc_customer.get("addresses", []):
+            shopify_addresses.append({
+                "first_name": addr.get("first_name", ""),
+                "last_name": addr.get("last_name", ""),
+                "address1": addr.get("address1", ""),
+                "address2": addr.get("address2", ""),
+                "city": addr.get("city", ""),
+                "province": addr.get("state_or_province", ""),
+                "country": addr.get("country", ""),
+                "zip": addr.get("postal_code", ""),
+                "phone": addr.get("phone", "")
+            })
+
+        body = {
+            "customer": {
+                "first_name": bc_customer.get("first_name", ""),
+                "last_name": bc_customer.get("last_name", ""),
+                "email": bc_customer.get("email"),
+                "phone": bc_customer.get("phone", ""),
+                "verified_email": True,
+                "addresses": shopify_addresses
+            }
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                res = await client.post(url, headers=self.headers, json=body)
+                if res.status_code == 201:
+                    return res.json().get("customer", {}).get("id")
+                else:
+                    logger.error(f"Failed to create customer '{bc_customer.get('email')}': {res.text}")
+                    return None
+        except Exception as e:
+            logger.error(f"Error creating customer '{bc_customer.get('email')}': {e}")
+            return None
+
+    async def create_order(self, bc_order: Dict) -> Optional[int]:
+        """Map and create a historical order in Shopify."""
+        self.validate_credentials()
+        if self.is_mock():
+            mock_id = 960000000 + bc_order.get('id', 0)
+            logger.info(f"[MOCK] Created order #{bc_order.get('id')} in Shopify (ID: {mock_id})")
+            return mock_id
+
+        url = f"{self.base_url}/orders.json"
+        
+        # Map Line Items
+        line_items = []
+        for prod in bc_order.get("products", []):
+            line_items.append({
+                "title": prod.get("name", ""),
+                "price": float(prod.get("price_inc_tax") or prod.get("price_ex_tax") or 0.0),
+                "quantity": int(prod.get("quantity") or 1),
+                "sku": prod.get("sku", "")
+            })
+
+        # Fallback if no line items
+        if not line_items:
+            line_items.append({
+                "title": "Imported Product",
+                "price": float(bc_order.get("total_inc_tax") or 0.0),
+                "quantity": 1
+            })
+
+        # Map Order Statuses
+        status_id = bc_order.get("status_id")
+        financial_status = "paid"
+        fulfillment_status = "fulfilled"
+        
+        # BigCommerce Status mappings
+        # 2 = Completed, 10 = Completed/Completed, etc.
+        if status_id in [0, 1, 7]: # Incomplete, Pending, Awaiting Payment
+            financial_status = "pending"
+            fulfillment_status = None
+        elif status_id in [8, 9, 11, 12]: # Awaiting Shipment, Awaiting Pickup, Partially Shipped, Awaiting Fulfillment
+            financial_status = "paid"
+            fulfillment_status = "partial" if status_id == 11 else None
+        elif status_id in [4, 5, 6]: # Refunded, Cancelled, Declined
+            financial_status = "refunded" if status_id == 4 else "voided"
+            fulfillment_status = "restocked"
+
+        # Billing Address
+        billing = bc_order.get("billing_address", {})
+        shopify_billing = {
+            "first_name": billing.get("first_name", ""),
+            "last_name": billing.get("last_name", ""),
+            "address1": billing.get("street_1", ""),
+            "address2": billing.get("street_2", ""),
+            "city": billing.get("city", ""),
+            "province": billing.get("state", ""),
+            "country": billing.get("country", ""),
+            "zip": billing.get("zip", ""),
+            "phone": billing.get("phone", "")
+        }
+
+        body = {
+            "order": {
+                "line_items": line_items,
+                "billing_address": shopify_billing,
+                "email": billing.get("email") or bc_order.get("customer_id", ""),
+                "financial_status": financial_status,
+                "fulfillment_status": fulfillment_status,
+                "subtotal_price": float(bc_order.get("subtotal_inc_tax") or bc_order.get("subtotal_ex_tax") or 0.0),
+                "total_tax": float(bc_order.get("total_tax") or 0.0),
+                "total_price": float(bc_order.get("total_inc_tax") or 0.0),
+                "send_receipt": False,
+                "send_fulfillment_receipt": False,
+                "note": f"Migrated from BigCommerce Order ID: {bc_order.get('id')}"
+            }
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                res = await client.post(url, headers=self.headers, json=body)
+                if res.status_code == 201:
+                    return res.json().get("order", {}).get("id")
+                else:
+                    logger.error(f"Failed to create order {bc_order.get('id')}: {res.text}")
+                    return None
+        except Exception as e:
+            logger.error(f"Error creating order {bc_order.get('id')}: {e}")
+            return None

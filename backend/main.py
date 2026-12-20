@@ -1,1032 +1,1476 @@
-"""StoreMigrate API: BigCommerce → Shopify migrations for many merchants.
-
-Every project route derives the owner from the verified session and filters
-by `owner_id`. Store secrets are accepted once, encrypted server-side and
-never returned to the browser.
-"""
-from __future__ import annotations
-
-import csv
-import datetime as dt
-import hashlib
-import hmac
-import io
-import logging
 import os
-import re
+import hmac
+import hashlib
+import datetime
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
+from typing import Optional, List, Dict
+from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, RedirectResponse, HTMLResponse, StreamingResponse
+import csv
+import io
+from sqlalchemy.orm import Session
+import logging
 import secrets
-import urllib.parse
-from contextlib import asynccontextmanager
-from typing import Any, Literal
+import httpx as httpx_client
 
-import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.encoders import jsonable_encoder
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel, Field
-from starlette.exceptions import HTTPException as StarletteHTTPException
-
-from backend import security
-from backend.auth import require_user, router as auth_router
-from backend.config import settings
-from backend.db import DatabaseUnavailable, get_db, new_id, utcnow
-from backend.security import decrypt_secret, encrypt_secret
+from backend.database import engine, Base, get_db
+from backend.models import (
+    SettingsModel, SettingsSchema, ConnectionTestResult,
+    MigrationJobModel, MigrationJobStatus, LogSchema, LogModel,
+    MigrationRequest, PreviewPage,
+    ProjectModel, ProjectCreate, ProjectUpdate, ProjectSchema,
+    ConnectionModel, ConnectionCreate, ConnectionSchema,
+    EntityMappingModel,
+    MappingRuleModel, MappingRuleSchema, MappingRuleUpdate,
+    ExclusionRequest, ExclusionClearRequest
+)
 from backend.services.bigcommerce_service import BigCommerceService
-from backend.services.migration_engine import STAGES, TERMINAL, delete_run_credentials, log as run_log
-from backend.services.provider_errors import ProviderError
-from backend.services.shopify_service import ShopifyService, validate_shop_domain
-from backend.worker import dispatch as dispatcher
+from backend.services.shopify_service import ShopifyService, clean_shopify_store_name
+from backend.services.migration_service import MigrationService, CANCELLED_JOBS
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Create database tables
+Base.metadata.create_all(bind=engine)
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    yield
+# Migration code to add lifecycle_status column if not present (SQLite)
+from sqlalchemy import inspect, text
+try:
+    inspector = inspect(engine)
+    
+    # Check projects table columns
+    projects_columns = [c['name'] for c in inspector.get_columns('projects')]
+    if 'lifecycle_status' not in projects_columns:
+        with engine.connect() as conn:
+            conn.execute(text("ALTER TABLE projects ADD COLUMN lifecycle_status TEXT"))
+            conn.commit()
+            logger.info("Added lifecycle_status column to projects table")
+            
+    # Check migration_jobs table columns
+    migration_jobs_columns = [c['name'] for c in inspector.get_columns('migration_jobs')]
+    jobs_to_add = [
+        ('project_id', 'INTEGER'),
+        ('run_type', 'TEXT'),
+        ('total_errors', 'INTEGER'),
+        ('total_warnings', 'INTEGER'),
+        ('total_skipped', 'INTEGER')
+    ]
+    for col_name, col_type in jobs_to_add:
+        if col_name not in migration_jobs_columns:
+            with engine.connect() as conn:
+                conn.execute(text(f"ALTER TABLE migration_jobs ADD COLUMN {col_name} {col_type}"))
+                conn.commit()
+                logger.info(f"Added {col_name} column to migration_jobs table")
+except Exception as e:
+    logger.warning(f"Database migration check failed/already applied: {e}")
 
+app = FastAPI(title="BigCommerce to Shopify Migration Platform")
 
-app = FastAPI(title="StoreMigrate — BigCommerce to Shopify", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-app.include_router(auth_router)
-
-
-# ═══ Cross-cutting: security headers, JSON errors ═══════════════════════
-
-@app.middleware("http")
-async def security_headers(request: Request, call_next):
-    try:
-        response = await call_next(request)
-    except DatabaseUnavailable:
-        response = JSONResponse({"detail": {"code": "DB_UNAVAILABLE", "message": "The service is temporarily unavailable. Your data is safe; try again shortly."}}, status_code=503)
-    if request.url.path.startswith("/api/"):
-        # Private, per-user data: never cache in shared caches or the browser.
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["Vary"] = "Cookie"
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("Referrer-Policy", "same-origin")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    if settings.cookie_secure:
-        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-    return response
-
-
-@app.exception_handler(DatabaseUnavailable)
-async def db_unavailable(_: Request, __: DatabaseUnavailable):
-    return JSONResponse({"detail": {"code": "DB_UNAVAILABLE", "message": "The service is temporarily unavailable. Your data is safe; try again shortly."}}, status_code=503)
-
-
-@app.exception_handler(StarletteHTTPException)
-async def http_error(request: Request, exc: StarletteHTTPException):
-    if exc.status_code == 404 and not request.url.path.startswith("/api/") and request.method == "GET":
-        index = _frontend_index()
-        if index:
-            return FileResponse(index, headers={"Cache-Control": "no-cache"})
-    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=getattr(exc, "headers", None))
-
-
-@app.exception_handler(RequestValidationError)
-async def validation_error(_: Request, exc: RequestValidationError):
-    first = (exc.errors() or [{}])[0]
-    where = ".".join(str(p) for p in first.get("loc", []) if p not in ("body",))
-    return JSONResponse({"detail": f"Invalid {where or 'request'}: {first.get('msg', 'check the values')}"}, status_code=422)
+# Configure CORS for local development
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"], # In development, allow Vite dev server
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
-def provider_http_error(exc: ProviderError) -> HTTPException:
-    status = {"auth": 400, "permission": 400, "not_found": 400, "config": 422, "validation": 400,
-              "throttled": 503, "temporary": 503}.get(exc.kind, 400)
-    return HTTPException(status_code=status, detail={"code": f"PROVIDER_{exc.kind.upper()}", "message": exc.message})
+
+def _get_bc_client_from_project(db: Session, project_id: int) -> BigCommerceService:
+    """Get BigCommerce client from project-specific connection."""
+    conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "bigcommerce"
+    ).first()
+    if not conn or not conn.bc_access_token:
+        raise HTTPException(status_code=400, detail="BigCommerce connection not configured for this project.")
+    return BigCommerceService(
+        store_hash=conn.bc_store_hash,
+        client_id=conn.bc_client_id,
+        access_token=conn.bc_access_token
+    )
+
+def _get_sf_client_from_project(db: Session, project_id: int) -> ShopifyService:
+    """Get Shopify client from project-specific connection."""
+    conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "shopify"
+    ).first()
+    if not conn or not conn.sf_access_token:
+        raise HTTPException(status_code=400, detail="Shopify connection not configured for this project.")
+    return ShopifyService(
+        store_name=conn.sf_store_name,
+        access_token=conn.sf_access_token
+    )
 
 
-def iso(value: Any) -> str | None:
-    if isinstance(value, dt.datetime):
-        return value.replace(microsecond=0).isoformat() + "Z"
-    return value
+# ═══════════════════════════════════════════════════════════════════════
+# PROJECT ENDPOINTS
+# ═══════════════════════════════════════════════════════════════════════
+
+@app.post("/api/projects", response_model=ProjectSchema)
+def create_project(project: ProjectCreate, db: Session = Depends(get_db)):
+    """Create a new migration project."""
+    # Generate project code if not provided
+    code = project.project_code or f"PRJ-{secrets.token_hex(4).upper()}"
+
+    db_project = ProjectModel(
+        project_name=project.project_name,
+        project_code=code,
+        source_platform=project.source_platform,
+        destination_platform=project.destination_platform,
+        timezone=project.timezone,
+        source_currency=project.source_currency,
+        destination_currency=project.destination_currency,
+        status="DRAFT",
+        notes=project.notes
+    )
+    db.add(db_project)
+    db.commit()
+    db.refresh(db_project)
+    return db_project
 
 
-# ═══ Health ═════════════════════════════════════════════════════════════
-
-@app.get("/api/health")
-def health():
-    try:
-        get_db().command("ping")
-        db_ok = True
-    except Exception:
-        db_ok = False
-    return JSONResponse({"ok": db_ok, "database": "up" if db_ok else "down", "queue": settings.queue_backend,
-                         "shopify_api_version": settings.shopify_api_version, "oauth": settings.oauth_enabled},
-                        status_code=200 if db_ok else 503)
+@app.get("/api/projects", response_model=list[ProjectSchema])
+def list_projects(db: Session = Depends(get_db)):
+    """List all migration projects."""
+    projects = db.query(ProjectModel).order_by(ProjectModel.created_at.desc()).all()
+    return projects
 
 
-# ═══ Ownership helpers ══════════════════════════════════════════════════
-
-def owned_project(project_id: str, user: dict) -> dict:
-    project = get_db().projects.find_one({"_id": project_id, "owner_id": user["_id"]})
+@app.get("/api/projects/{project_id}", response_model=ProjectSchema)
+def get_project(project_id: int, db: Session = Depends(get_db)):
+    """Get a single project by ID."""
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
     if not project:
-        # Same answer whether it does not exist or belongs to someone else.
         raise HTTPException(status_code=404, detail="Project not found.")
     return project
 
 
-def owned_run(project: dict, run_id: str) -> dict:
-    run = get_db().runs.find_one({"_id": run_id, "project_id": project["_id"], "owner_id": project["owner_id"]})
-    if not run:
-        raise HTTPException(status_code=404, detail="Migration job not found.")
-    return run
+@app.patch("/api/projects/{project_id}", response_model=ProjectSchema)
+def update_project(project_id: int, update: ProjectUpdate, db: Session = Depends(get_db)):
+    """Update project details."""
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
 
+    update_data = update.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(project, field, value)
 
-def touch(project_id: str, **fields) -> None:
-    get_db().projects.update_one({"_id": project_id}, {"$set": {"updated_at": utcnow(), **fields}})
-
-
-# ═══ Projects ═══════════════════════════════════════════════════════════
-
-class ProjectCreate(BaseModel):
-    project_name: str = Field(min_length=1, max_length=120)
-    notes: str | None = Field(default=None, max_length=4000)
-    timezone: str = "UTC"
-    source_currency: str = "USD"
-    destination_currency: str = "USD"
-
-
-class ProjectUpdate(BaseModel):
-    project_name: str | None = Field(default=None, min_length=1, max_length=120)
-    notes: str | None = Field(default=None, max_length=4000)
-
-
-def project_view(p: dict, latest_run: dict | None = None, include_runs: bool = False) -> dict:
-    pair = p.get("store_pair") or {}
-    view = {
-        "id": p["_id"],
-        "project_name": p["project_name"],
-        "project_code": p.get("project_code"),
-        "source_platform": "bigcommerce",
-        "destination_platform": "shopify",
-        "timezone": p.get("timezone", "UTC"),
-        "source_currency": p.get("source_currency", "USD"),
-        "destination_currency": p.get("destination_currency", "USD"),
-        "status": p.get("status", "DRAFT"),
-        "selected_modules": p.get("selected_modules") or [],
-        "notes": p.get("notes"),
-        "created_at": iso(p.get("created_at")),
-        "updated_at": iso(p.get("updated_at")),
-        "source_store": {"store_hash": (pair.get("bc") or {}).get("store_hash"), "name": (pair.get("bc") or {}).get("name")} if pair.get("bc") else None,
-        "destination_store": {"domain": (pair.get("sf") or {}).get("domain"), "name": (pair.get("sf") or {}).get("name")} if pair.get("sf") else None,
-        "source_counts": p.get("source_counts"),
-        "counts_fetched_at": iso(p.get("counts_fetched_at")),
-    }
-    if latest_run is not None:
-        view["latest_job"] = run_view(latest_run) if latest_run else None
-    return view
-
-
-@app.get("/api/projects")
-def list_projects(user: dict = Depends(require_user)):
-    db = get_db()
-    projects = list(db.projects.find({"owner_id": user["_id"]}).sort("updated_at", -1).limit(200))
-    out = []
-    for p in projects:
-        latest = db.runs.find_one({"owner_id": user["_id"], "project_id": p["_id"]}, sort=[("created_at", -1)])
-        out.append(project_view(p, latest or False))
-    return out
-
-
-@app.post("/api/projects", status_code=201)
-def create_project(body: ProjectCreate, user: dict = Depends(require_user)):
-    now = utcnow()
-    doc = {
-        "_id": new_id(),
-        "owner_id": user["_id"],
-        "project_name": body.project_name.strip(),
-        "project_code": f"PRJ-{secrets.token_hex(3).upper()}",
-        "notes": body.notes,
-        "timezone": body.timezone,
-        "source_currency": body.source_currency,
-        "destination_currency": body.destination_currency,
-        "status": "DRAFT",
-        "selected_modules": ["brands", "categories", "products", "customers", "orders"],
-        "lifecycle_status": {},
-        "store_pair": {},
-        "active_run_id": None,
-        "created_at": now,
-        "updated_at": now,
-    }
-    get_db().projects.insert_one(doc)
-    return project_view(doc, False)
-
-
-@app.get("/api/projects/{project_id}")
-def get_project(project_id: str, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    latest = get_db().runs.find_one({"owner_id": user["_id"], "project_id": p["_id"]}, sort=[("created_at", -1)])
-    return project_view(p, latest or False)
-
-
-@app.patch("/api/projects/{project_id}")
-def update_project(project_id: str, body: ProjectUpdate, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    changes = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
-    if changes:
-        touch(p["_id"], **changes)
-    return get_project(project_id, user)
+    project.updated_at = datetime.datetime.utcnow()
+    db.commit()
+    db.refresh(project)
+    return project
 
 
 @app.delete("/api/projects/{project_id}")
-def delete_project(project_id: str, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    db = get_db()
-    if db.runs.find_one({"project_id": p["_id"], "owner_id": user["_id"], "status": {"$in": ["queued", "running"]}}):
-        raise HTTPException(status_code=409, detail="Cancel the running migration before deleting this project.")
-    run_ids = [r["_id"] for r in db.runs.find({"project_id": p["_id"], "owner_id": user["_id"]}, {"_id": 1})]
-    q = {"owner_id": user["_id"], "project_id": p["_id"]}
-    db.credentials.delete_many(q)
-    db.connections.delete_many(q)
-    db.item_mappings.delete_many(q)
-    db.mapping_rules.delete_many(q)
-    if run_ids:
-        db.logs.delete_many({"run_id": {"$in": run_ids}})
-        db.run_items.delete_many({"run_id": {"$in": run_ids}})
-        db.runs.delete_many({"_id": {"$in": run_ids}})
-    db.projects.delete_one({"_id": p["_id"], "owner_id": user["_id"]})
-    return {"message": "Project deleted."}
+def delete_project(project_id: int, db: Session = Depends(get_db)):
+    """Delete a project and all related data."""
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    
+    # 1. Delete mapping rules
+    db.query(MappingRuleModel).filter(MappingRuleModel.project_id == project_id).delete(synchronize_session=False)
+    
+    # 2. Delete connections
+    db.query(ConnectionModel).filter(ConnectionModel.project_id == project_id).delete(synchronize_session=False)
+    
+    # 3. Delete entity mappings
+    db.query(EntityMappingModel).filter(EntityMappingModel.project_id == project_id).delete(synchronize_session=False)
+    
+    # 4. Delete migration jobs and their logs
+    job_ids = [j.id for j in db.query(MigrationJobModel).filter(MigrationJobModel.project_id == project_id).all()]
+    if job_ids:
+        db.query(LogModel).filter(LogModel.job_id.in_(job_ids)).delete(synchronize_session=False)
+        db.query(MigrationJobModel).filter(MigrationJobModel.id.in_(job_ids)).delete(synchronize_session=False)
+        
+    # 5. Delete project
+    db.delete(project)
+    db.commit()
+    return {"message": "Project deleted successfully."}
 
 
-# ═══ Connections ════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
+# PROJECT CONNECTION ENDPOINTS
+# ═══════════════════════════════════════════════════════════════════════
 
-class BigCommerceConnect(BaseModel):
-    store_hash: str = Field(max_length=200)
-    client_id: str | None = Field(default="", max_length=200)
-    access_token: str = Field(min_length=1, max_length=500)
+@app.post("/api/projects/{project_id}/connections", response_model=ConnectionSchema)
+def create_connection(project_id: int, conn: ConnectionCreate, db: Session = Depends(get_db)):
+    """Add or update a platform connection for a project."""
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
 
+    # Check if connection already exists for this platform
+    existing = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == conn.platform
+    ).first()
 
-class ShopifyConnect(BaseModel):
-    shop: str = Field(max_length=200)
-    auth_method: Literal["access_token", "client_credentials"] = "access_token"
-    access_token: str | None = Field(default=None, max_length=500)
-    client_id: str | None = Field(default=None, max_length=200)
-    client_secret: str | None = Field(default=None, max_length=500)
-
-
-def _session_credentials(user: dict, project_id: str, platform: str, session: dict) -> dict | None:
-    doc = get_db().credentials.find_one({
-        "owner_id": user["_id"], "project_id": project_id, "platform": platform,
-        "scope": "session", "session_id": session["_id"],
-    })
-    if not doc or doc["expires_at"] <= utcnow():
-        return None
-    return decrypt_secret(doc["secret"])
-
-
-def connection_view(conn: dict | None, has_live_credentials: bool, platform: str) -> dict:
-    if not conn:
-        return {"platform": platform, "status": "NOT_CONNECTED", "validation_status": "NOT_TESTED"}
-    validated = conn.get("validation_status") == "VALID"
-    if validated and has_live_credentials:
-        status = "CONNECTED"
-    elif validated or conn.get("identity"):
-        status = "RECONNECT_REQUIRED"
-    elif conn.get("validation_status") == "INVALID":
-        status = "INVALID"
+    if existing:
+        # Update existing connection
+        if conn.bc_store_hash:
+            existing.bc_store_hash = conn.bc_store_hash.strip()
+        if conn.bc_client_id:
+            existing.bc_client_id = conn.bc_client_id.strip()
+        if conn.bc_access_token:
+            existing.bc_access_token = conn.bc_access_token.strip()
+        if conn.sf_store_name:
+            existing.sf_store_name = clean_shopify_store_name(conn.sf_store_name)
+        if conn.sf_access_token:
+            existing.sf_access_token = conn.sf_access_token.strip()
+        if conn.sf_api_version:
+            existing.sf_api_version = conn.sf_api_version
+        existing.validation_status = "NOT_TESTED"
+        existing.updated_at = datetime.datetime.utcnow()
+        db.commit()
+        db.refresh(existing)
+        return existing
     else:
-        status = "NOT_CONNECTED"
-    ident = conn.get("identity") or {}
+        db_conn = ConnectionModel(
+            project_id=project_id,
+            platform=conn.platform,
+            bc_store_hash=conn.bc_store_hash.strip() if conn.bc_store_hash else None,
+            bc_client_id=conn.bc_client_id.strip() if conn.bc_client_id else None,
+            bc_access_token=conn.bc_access_token.strip() if conn.bc_access_token else None,
+            sf_store_name=clean_shopify_store_name(conn.sf_store_name) if conn.sf_store_name else None,
+            sf_access_token=conn.sf_access_token.strip() if conn.sf_access_token else None,
+            sf_api_version=conn.sf_api_version,
+            validation_status="NOT_TESTED"
+        )
+        db.add(db_conn)
+        db.commit()
+        db.refresh(db_conn)
+
+        # Update project status
+        if project.status == "DRAFT":
+            project.status = "CONNECTION_PENDING"
+            db.commit()
+
+        return db_conn
+
+
+@app.get("/api/projects/{project_id}/connections", response_model=list[ConnectionSchema])
+def get_connections(project_id: int, db: Session = Depends(get_db)):
+    """List all connections for a project."""
+    connections = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id
+    ).all()
+    return connections
+@app.delete("/api/projects/{project_id}/connections/{connection_id}")
+def delete_connection(project_id: int, connection_id: int, db: Session = Depends(get_db)):
+    """Disconnect and delete a connection."""
+    conn = db.query(ConnectionModel).filter(
+        ConnectionModel.id == connection_id,
+        ConnectionModel.project_id == project_id
+    ).first()
+    if not conn:
+        raise HTTPException(status_code=404, detail="Connection not found.")
+    
+    db.delete(conn)
+    
+    # Update project status if needed
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if project and project.status in ("CONNECTION_VALIDATED", "AUDIT_COMPLETE", "MAPPING_REQUIRED"):
+        project.status = "CONNECTION_PENDING"
+        
+    db.commit()
+    return {"message": "Disconnected and connection deleted successfully."}
+
+
+
+@app.post("/api/projects/{project_id}/connections/{connection_id}/validate")
+async def validate_connection(project_id: int, connection_id: int, db: Session = Depends(get_db)):
+    """Validate a platform connection and update capability matrix."""
+    conn = db.query(ConnectionModel).filter(
+        ConnectionModel.id == connection_id,
+        ConnectionModel.project_id == project_id
+    ).first()
+    if not conn:
+        raise HTTPException(status_code=404, detail="Connection not found.")
+
+    if conn.platform == "bigcommerce":
+        bc = BigCommerceService(
+            store_hash=conn.bc_store_hash,
+            client_id=conn.bc_client_id,
+            access_token=conn.bc_access_token
+        )
+        is_connected = await bc.test_connection()
+        capabilities = {}
+        if is_connected:
+            try:
+                counts = await bc.get_counts()
+                capabilities = {
+                    "products": "AVAILABLE" if counts.get("products", 0) >= 0 else "ENDPOINT_UNAVAILABLE",
+                    "categories": "AVAILABLE" if counts.get("categories", 0) >= 0 else "ENDPOINT_UNAVAILABLE",
+                    "brands": "AVAILABLE" if counts.get("brands", 0) >= 0 else "ENDPOINT_UNAVAILABLE",
+                    "customers": "AVAILABLE" if counts.get("customers", 0) >= 0 else "ENDPOINT_UNAVAILABLE",
+                    "orders": "AVAILABLE" if counts.get("orders", 0) >= 0 else "ENDPOINT_UNAVAILABLE",
+                }
+                conn.store_name_display = conn.bc_store_hash
+                conn.store_domain = f"store-{conn.bc_store_hash}.mybigcommerce.com"
+            except Exception as e:
+                capabilities = {"error": str(e)}
+        conn.validation_status = "VALID" if is_connected else "INVALID"
+        conn.capabilities = capabilities
+        conn.last_validated_at = datetime.datetime.utcnow()
+        conn.validation_error = None if is_connected else "Connection failed"
+
+    elif conn.platform == "shopify":
+        sf = ShopifyService(
+            store_name=conn.sf_store_name,
+            access_token=conn.sf_access_token
+        )
+        
+        is_connected = False
+        error_msg = "Connection failed"
+        try:
+            sf.validate_credentials()
+            is_connected = await sf.test_connection()
+            if not is_connected:
+                error_msg = "Shopify connection failed. Please check your shop name and access token."
+        except Exception as e:
+            error_msg = str(e)
+            
+        capabilities = {}
+        if is_connected:
+            capabilities = {
+                "products": "AVAILABLE",
+                "collections": "AVAILABLE",
+                "customers": "AVAILABLE",
+                "orders": "AVAILABLE",
+                "inventory": "AVAILABLE",
+            }
+            conn.store_name_display = conn.sf_store_name
+            conn.store_domain = f"{conn.sf_store_name}.myshopify.com" if not conn.sf_store_name.endswith(".myshopify.com") else conn.sf_store_name
+
+        conn.validation_status = "VALID" if is_connected else "INVALID"
+        conn.capabilities = capabilities
+        conn.last_validated_at = datetime.datetime.utcnow()
+        conn.validation_error = None if is_connected else error_msg
+
+    db.commit()
+    db.refresh(conn)
+
+    # If both connections are valid, update project status
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if project:
+        bc_conn = db.query(ConnectionModel).filter(
+            ConnectionModel.project_id == project_id,
+            ConnectionModel.platform == "bigcommerce",
+            ConnectionModel.validation_status == "VALID"
+        ).first()
+        sf_conn = db.query(ConnectionModel).filter(
+            ConnectionModel.project_id == project_id,
+            ConnectionModel.platform == "shopify",
+            ConnectionModel.validation_status == "VALID"
+        ).first()
+        if bc_conn and sf_conn and project.status in ("DRAFT", "CONNECTION_PENDING"):
+            project.status = "CONNECTION_VALIDATED"
+            db.commit()
+
     return {
-        "platform": platform,
-        "status": status,
-        # Kept for components that read the legacy field.
-        "validation_status": "VALID" if status == "CONNECTED" else ("INVALID" if status == "INVALID" else "NOT_TESTED"),
-        "auth_method": conn.get("auth_method"),
-        "store_hash": ident.get("store_hash"),
-        "shop": ident.get("domain") if platform == "shopify" else None,
-        "store_name": ident.get("name"),
-        "store_domain": ident.get("domain"),
-        "validation_error": conn.get("validation_error"),
-        "last_validated_at": iso(conn.get("last_validated_at")),
-        "capabilities": conn.get("capabilities") or {},
+        "connection_id": conn.id,
+        "platform": conn.platform,
+        "validation_status": conn.validation_status,
+        "capabilities": conn.capabilities,
+        "store_name": conn.store_name_display,
+        "store_domain": conn.store_domain,
+        "last_validated_at": str(conn.last_validated_at) if conn.last_validated_at else None,
+        "error": conn.validation_error
     }
 
 
-@app.get("/api/projects/{project_id}/connections")
-def get_connections(project_id: str, request: Request, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    session = request.state.session
-    db = get_db()
-    out = {}
-    for platform in ("bigcommerce", "shopify"):
-        conn = db.connections.find_one({"owner_id": user["_id"], "project_id": p["_id"], "platform": platform})
-        live = _session_credentials(user, p["_id"], platform, session) is not None
-        out[platform] = connection_view(conn, live, platform)
-    return out
+# ═══════════════════════════════════════════════════════════════════════
+# PROJECT MODULES ENDPOINTS
+# ═══════════════════════════════════════════════════════════════════════
 
-
-def _pair_key(pair: dict) -> str | None:
-    if pair.get("bc") and pair.get("sf"):
-        return f"bc:{pair['bc']['store_id']}|sf:{pair['sf']['shop_id']}"
-    return None
-
-
-def _bind_store(project: dict, platform: str, identity: dict) -> None:
-    """Pin the project to one store per side. A different store cannot reuse old mappings."""
-    db = get_db()
-    side = "bc" if platform == "bigcommerce" else "sf"
-    id_field = "store_id" if side == "bc" else "shop_id"
-    current = (project.get("store_pair") or {}).get(side)
-    if current and current.get(id_field) != identity[id_field]:
-        has_history = db.runs.find_one({"project_id": project["_id"], "owner_id": project["owner_id"]}, {"_id": 1}) or \
-            db.item_mappings.find_one({"project_id": project["_id"], "owner_id": project["owner_id"]}, {"_id": 1})
-        if has_history:
-            name = "BigCommerce" if side == "bc" else "Shopify"
-            raise HTTPException(status_code=409, detail={
-                "code": "STORE_MISMATCH",
-                "message": f"This project is tied to a different {name} store ({current.get('store_hash') or current.get('domain')}). "
-                           f"Its migration history and record mappings cannot be reused for another store. Create a new project for this store.",
-            })
-    pair = dict(project.get("store_pair") or {})
-    pair[side] = {id_field: identity[id_field], **{k: identity.get(k) for k in ("store_hash", "domain", "name")}}
-    update: dict = {"store_pair": pair, "pair_key": _pair_key(pair)}
-    if project.get("status") in (None, "DRAFT"):
-        update["status"] = "CONNECTION_PENDING"
-    touch(project["_id"], **update)
-    project.update(update)
-
-
-def _save_connection(user: dict, project: dict, session: dict, platform: str, identity: dict, secret: dict,
-                     auth_method: str, capabilities: dict) -> None:
-    db = get_db()
-    now = utcnow()
-    q = {"owner_id": user["_id"], "project_id": project["_id"], "platform": platform}
-    db.connections.update_one(q, {
-        "$set": {"identity": identity, "auth_method": auth_method, "validation_status": "VALID", "validation_error": None,
-                 "last_validated_at": now, "capabilities": capabilities, "updated_at": now},
-        "$setOnInsert": {"_id": new_id(), "created_at": now},
-    }, upsert=True)
-    db.credentials.delete_many({**q, "scope": "session"})
-    db.credentials.insert_one({
-        "_id": new_id(), **q, "scope": "session", "session_id": session["_id"],
-        "secret": encrypt_secret(secret), "created_at": now, "expires_at": session["expires_at"],
-    })
-    both = db.connections.count_documents({"owner_id": user["_id"], "project_id": project["_id"], "validation_status": "VALID"})
-    if both >= 2 and project.get("status") in ("DRAFT", "CONNECTION_PENDING", "BLOCKED"):
-        touch(project["_id"], status="CONNECTION_VALIDATED")
-
-
-def _record_failure(user: dict, project: dict, platform: str, message: str) -> None:
-    now = utcnow()
-    get_db().connections.update_one(
-        {"owner_id": user["_id"], "project_id": project["_id"], "platform": platform},
-        {"$set": {"validation_status": "INVALID", "validation_error": message, "last_validated_at": now, "updated_at": now},
-         "$setOnInsert": {"_id": new_id(), "created_at": now}},
-        upsert=True,
-    )
-
-
-@app.post("/api/projects/{project_id}/connections/bigcommerce")
-async def connect_bigcommerce(project_id: str, body: BigCommerceConnect, request: Request, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    try:
-        bc = BigCommerceService(body.store_hash, body.client_id or "", body.access_token)
-        identity = await bc.get_store_identity()
-        counts = await bc.get_counts()
-    except ProviderError as exc:
-        _record_failure(user, p, "bigcommerce", exc.message)
-        raise provider_http_error(exc)
-    _bind_store(p, "bigcommerce", identity)
-    secret = {"store_hash": bc.store_hash, "client_id": bc.client_id, "access_token": bc.access_token}
-    caps = {k: "AVAILABLE" for k in ("products", "categories", "brands", "customers", "orders")}
-    _save_connection(user, p, request.state.session, "bigcommerce", identity, secret, "api_account", caps)
-    touch(p["_id"], source_counts=counts, counts_fetched_at=utcnow())
-    return {"connection": connection_view(get_db().connections.find_one({"owner_id": user["_id"], "project_id": p["_id"], "platform": "bigcommerce"}), True, "bigcommerce"),
-            "counts": counts}
-
-
-@app.post("/api/projects/{project_id}/connections/shopify")
-async def connect_shopify(project_id: str, body: ShopifyConnect, request: Request, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    try:
-        if body.auth_method == "client_credentials":
-            sf = ShopifyService(body.shop, client_id=body.client_id, client_secret=body.client_secret)
-            secret = {"shop": sf.store_name, "client_id": sf.client_id, "client_secret": sf.client_secret}
-        else:
-            sf = ShopifyService(body.shop, body.access_token)
-            secret = {"shop": sf.store_name, "access_token": sf.access_token}
-        identity = await sf.get_shop_identity()
-    except ProviderError as exc:
-        _record_failure(user, p, "shopify", exc.message)
-        raise provider_http_error(exc)
-    _bind_store(p, "shopify", identity)
-    caps = {k: "AVAILABLE" for k in ("products", "collections", "customers", "orders")}
-    _save_connection(user, p, request.state.session, "shopify", identity, secret, body.auth_method, caps)
-    return {"connection": connection_view(get_db().connections.find_one({"owner_id": user["_id"], "project_id": p["_id"], "platform": "shopify"}), True, "shopify")}
-
-
-@app.delete("/api/projects/{project_id}/connections/{platform}")
-def disconnect(project_id: str, platform: Literal["bigcommerce", "shopify"], user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    db = get_db()
-    q = {"owner_id": user["_id"], "project_id": p["_id"], "platform": platform}
-    # Revokes this project's access everywhere, including running jobs: they stop at the next item boundary.
-    removed = db.credentials.delete_many(q).deleted_count
-    db.connections.update_one(q, {"$set": {"validation_status": "DISCONNECTED", "updated_at": utcnow()}})
-    for run in db.runs.find({"owner_id": user["_id"], "project_id": p["_id"], "status": {"$in": ["queued", "running"]}}, {"_id": 1}):
-        run_log(run["_id"], "WARNING", f"{'BigCommerce' if platform == 'bigcommerce' else 'Shopify'} was disconnected by the owner; the job will pause.")
-    if p.get("status") in ("CONNECTION_VALIDATED",):
-        touch(p["_id"], status="CONNECTION_PENDING")
-    return {"message": "Disconnected.", "revoked_credentials": removed}
-
-
-# ─── Shopify OAuth (platform app with public distribution) ─────────────
-
-def _verify_shopify_hmac(params: dict[str, str]) -> bool:
-    given = params.get("hmac", "")
-    msg = "&".join(f"{k}={v}" for k, v in sorted((k, v) for k, v in params.items() if k not in ("hmac", "signature")))
-    digest = hmac.new(settings.shopify_client_secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
-    return bool(given) and hmac.compare_digest(digest, given)
-
-
-@app.get("/api/projects/{project_id}/shopify/oauth/start")
-def shopify_oauth_start(project_id: str, request: Request, shop: str = Query(...), user: dict = Depends(require_user)):
-    if not settings.oauth_enabled:
-        raise HTTPException(status_code=400, detail="Shopify OAuth is not configured on this server. Use an access token or client credentials.")
-    p = owned_project(project_id, user)
-    try:
-        shop_domain = validate_shop_domain(shop)
-    except ProviderError as exc:
-        raise provider_http_error(exc)
-    state = secrets.token_urlsafe(24)
-    get_db().oauth_states.insert_one({
-        "_id": new_id(), "state_hash": hashlib.sha256(state.encode()).hexdigest(), "owner_id": user["_id"],
-        "project_id": p["_id"], "session_id": request.state.session["_id"], "shop": shop_domain,
-        "expires_at": utcnow() + dt.timedelta(minutes=10),
-    })
-    redirect_uri = f"{settings.app_url}/api/shopify/callback"
-    qs = urllib.parse.urlencode({"client_id": settings.shopify_client_id, "scope": settings.shopify_scopes,
-                                 "redirect_uri": redirect_uri, "state": state})
-    return RedirectResponse(f"https://{shop_domain}/admin/oauth/authorize?{qs}", status_code=302)
-
-
-@app.get("/api/shopify/callback")
-async def shopify_oauth_callback(request: Request):
-    params = dict(request.query_params)
-    if not settings.oauth_enabled or not _verify_shopify_hmac(params):
-        raise HTTPException(status_code=400, detail="Invalid Shopify callback signature.")
-    db = get_db()
-    state_doc = db.oauth_states.find_one_and_delete({"state_hash": hashlib.sha256(params.get("state", "").encode()).hexdigest()})
-    if not state_doc or state_doc["expires_at"] <= utcnow():
-        raise HTTPException(status_code=400, detail="This Shopify authorization link has expired. Start again from your project.")
-    try:
-        shop = validate_shop_domain(params.get("shop"))
-    except ProviderError as exc:
-        raise provider_http_error(exc)
-    if shop != state_doc["shop"]:
-        raise HTTPException(status_code=400, detail="The Shopify store does not match the one you started connecting.")
-    session = security.lookup_session(request.cookies.get(security.SESSION_COOKIE))
-    if not session or session["_id"] != state_doc["session_id"]:
-        return RedirectResponse(f"/signin?next=/projects/{state_doc['project_id']}", status_code=302)
-    user = db.users.find_one({"_id": state_doc["owner_id"]})
-    project = db.projects.find_one({"_id": state_doc["project_id"], "owner_id": state_doc["owner_id"]})
-    if not user or not project:
-        raise HTTPException(status_code=404, detail="Project not found.")
-    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-        res = await client.post(f"https://{shop}/admin/oauth/access_token",
-                                json={"client_id": settings.shopify_client_id, "client_secret": settings.shopify_client_secret,
-                                      "code": params.get("code", "")})
-    if res.status_code != 200 or not res.json().get("access_token"):
-        return RedirectResponse(f"/projects/{project['_id']}?shopify=error", status_code=302)
-    token = res.json()["access_token"]
-    try:
-        sf = ShopifyService(shop, token)
-        identity = await sf.get_shop_identity()
-        _bind_store(project, "shopify", identity)
-    except (ProviderError, HTTPException):
-        return RedirectResponse(f"/projects/{project['_id']}?shopify=mismatch", status_code=302)
-    _save_connection(user, project, session, "shopify", identity, {"shop": shop, "access_token": token}, "oauth",
-                     {k: "AVAILABLE" for k in ("products", "collections", "customers", "orders")})
-    return RedirectResponse(f"/projects/{project['_id']}?shopify=connected", status_code=302)
-
-
-# ═══ Modules, lifecycle and mapping rules ═══════════════════════════════
-
+# Module definitions with dependencies
 MODULE_REGISTRY = {
-    "brands": {"label": "Brands", "hard_deps": [], "recommended_deps": [], "description": "Brand → Vendor mapping", "supported": True},
-    "categories": {"label": "Categories & Collections", "hard_deps": [], "recommended_deps": [], "description": "Category → Collection conversion", "supported": True},
-    "products": {"label": "Products", "hard_deps": [], "recommended_deps": ["brands", "categories"], "description": "Products with options, variants and images", "supported": True},
-    "customers": {"label": "Customers", "hard_deps": [], "recommended_deps": [], "description": "Customer profiles & addresses", "supported": True},
-    "orders": {"label": "Orders", "hard_deps": [], "recommended_deps": ["customers", "products"], "description": "Historical orders with line items", "supported": True},
+    "brands": {"label": "Brands", "icon": "🏷️", "hard_deps": [], "recommended_deps": [], "description": "Brand → Vendor mapping"},
+    "categories": {"label": "Categories & Collections", "icon": "📂", "hard_deps": [], "recommended_deps": ["navigation"], "description": "Category → Collection conversion"},
+    "products": {"label": "Products", "icon": "📦", "hard_deps": [], "recommended_deps": ["brands", "categories"], "description": "Products with options & variants"},
+    "product_variants": {"label": "Product Variants", "icon": "🔀", "hard_deps": ["products"], "recommended_deps": [], "description": "Options and variant mapping"},
+    "product_media": {"label": "Product Media", "icon": "🖼️", "hard_deps": ["products"], "recommended_deps": ["product_variants"], "description": "Images and video upload"},
+    "inventory": {"label": "Inventory", "icon": "📊", "hard_deps": ["products", "product_variants"], "recommended_deps": [], "description": "Inventory levels & locations"},
+    "customers": {"label": "Customers", "icon": "👥", "hard_deps": [], "recommended_deps": ["customer_groups"], "description": "Customer profiles & addresses"},
+    "customer_addresses": {"label": "Customer Addresses", "icon": "📍", "hard_deps": ["customers"], "recommended_deps": [], "description": "Multiple addresses per customer"},
+    "customer_groups": {"label": "Customer Groups", "icon": "👨‍👩‍👧‍👦", "hard_deps": [], "recommended_deps": ["customers"], "description": "Groups → Tags + Segments"},
+    "store_credit": {"label": "Store Credit", "icon": "💰", "hard_deps": ["customers"], "recommended_deps": [], "description": "Financial: credit balance migration"},
+    "gift_cards": {"label": "Gift Cards", "icon": "🎁", "hard_deps": [], "recommended_deps": ["customers"], "description": "Gift card products & issued certificates"},
+    "orders": {"label": "Orders", "icon": "📋", "hard_deps": ["customers"], "recommended_deps": ["products", "product_variants"], "description": "Historical orders with line items"},
+    "transactions": {"label": "Transactions", "icon": "💳", "hard_deps": ["orders"], "recommended_deps": [], "description": "Payment transaction history"},
+    "fulfillments": {"label": "Fulfillments & Tracking", "icon": "🚚", "hard_deps": ["orders"], "recommended_deps": [], "description": "Shipment and tracking data"},
+    "refunds": {"label": "Refunds", "icon": "↩️", "hard_deps": ["orders", "transactions"], "recommended_deps": ["fulfillments"], "description": "Full and partial refunds"},
+    "pages": {"label": "Pages", "icon": "📄", "hard_deps": [], "recommended_deps": [], "description": "CMS pages content"},
+    "blogs": {"label": "Blogs & Articles", "icon": "📝", "hard_deps": [], "recommended_deps": [], "description": "Blog posts and articles"},
+    "navigation": {"label": "Navigation", "icon": "🗂️", "hard_deps": [], "recommended_deps": ["categories", "pages", "blogs"], "description": "Menu structure"},
+    "redirects": {"label": "URL Redirects", "icon": "🔗", "hard_deps": [], "recommended_deps": ["products", "categories", "pages"], "description": "SEO redirect rules"},
+    "discounts": {"label": "Discounts & Coupons", "icon": "🏷️", "hard_deps": [], "recommended_deps": ["products", "categories", "customers"], "description": "Coupon and promotion rules"},
 }
-
-DEFAULT_PRODUCT_MAPPINGS = [
-    ("Name", "DIRECT", "title"), ("Description", "DIRECT", "body_html"), ("Brand", "DIRECT", "vendor"),
-    ("Categories", "DIRECT", "collections"), ("SKU", "DIRECT", "sku"), ("Price", "DIRECT", "price"),
-    ("Sale Price", "DIRECT", "sale_price"), ("Retail Price", "DIRECT", "compare_at_price"), ("UPC/GTIN", "DIRECT", "barcode"),
-    ("Weight", "DIRECT", "weight"), ("Width", "METAFIELD", "custom.width"), ("Height", "METAFIELD", "custom.height"),
-    ("Depth", "METAFIELD", "custom.depth"), ("Warranty", "METAFIELD", "custom.warranty"),
-    ("Availability text", "METAFIELD", "custom.availability"), ("Search Keywords", "TAG", "search_keywords"),
-    ("Page Title", "DIRECT", "seo_title"), ("Meta Description", "DIRECT", "seo_description"),
-]
-
-LIFECYCLE = [
-    (1, "Connect", "Connect and verify the BigCommerce source and Shopify destination."),
-    (2, "Audit", "Fetch real record counts from BigCommerce."),
-    (3, "Select scope", "Choose which record types to move."),
-    (4, "Export", "Optionally download a CSV snapshot of BigCommerce products."),
-    (5, "Normalize", "Records are read page by page and converted to Shopify inputs."),
-    (6, "Map", "Review field mapping rules (metafields, tags, direct fields)."),
-    (7, "Validate", "Shopify validates each record; rejected records are listed with the reason."),
-    (8, "Dry run", "Review scope, store identities and side effects before starting."),
-    (9, "Test migration", "Optionally migrate a few selected records first from the data browser."),
-    (10, "Full migration", "Run the full migration in dependency order."),
-    (11, "Delta migration", "Run again later: already migrated records are skipped."),
-    (12, "Cutover", "Freeze the source store, run a final pass and point your domain to Shopify."),
-    (13, "Reconciliation", "Compare counts and review failures and records needing review."),
-    (14, "Archive", "Disconnect both stores to revoke stored access."),
-]
 
 
 @app.get("/api/modules")
-def get_modules(user: dict = Depends(require_user)):
+def get_available_modules():
+    """Get all available migration modules with dependency info."""
     return MODULE_REGISTRY
 
 
-class ModulesBody(BaseModel):
-    modules: list[str]
+@app.get("/api/projects/{project_id}/modules")
+def get_project_modules(project_id: int, db: Session = Depends(get_db)):
+    """Get selected modules for a project with dependency resolution."""
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    selected = project.selected_modules or []
+
+    # Build resolved list with dependency info
+    resolved = []
+    for key, mod in MODULE_REGISTRY.items():
+        is_selected = key in selected
+        missing_hard = [d for d in mod["hard_deps"] if d not in selected]
+        missing_recommended = [d for d in mod["recommended_deps"] if d not in selected]
+
+        resolved.append({
+            "key": key,
+            **mod,
+            "selected": is_selected,
+            "missing_hard_deps": missing_hard if is_selected else [],
+            "missing_recommended_deps": missing_recommended if is_selected else [],
+            "blocked": len(missing_hard) > 0 and is_selected,
+        })
+
+    return {"selected": selected, "modules": resolved}
 
 
 @app.put("/api/projects/{project_id}/modules")
-def update_modules(project_id: str, body: ModulesBody, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    selected = [k for k in STAGES if k in set(body.modules)]
-    touch(p["_id"], selected_modules=selected)
-    return {"selected": selected, "warnings": [], "message": f"Selected {len(selected)} record type{'s' if len(selected) != 1 else ''}"}
+def update_project_modules(project_id: int, body: dict, db: Session = Depends(get_db)):
+    """Update selected modules for a project. Save exactly what is sent."""
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
 
+    selected = set(body.get("modules", []))
+
+    # Verify module keys are valid
+    selected = {k for k in selected if k in MODULE_REGISTRY}
+
+    project.selected_modules = list(selected)
+    if project.status in ("CONNECTION_VALIDATED", "AUDIT_COMPLETE"):
+        project.status = "MAPPING_REQUIRED"
+    project.updated_at = datetime.datetime.utcnow()
+    db.commit()
+
+    # Compute dependency warnings
+    warnings = []
+    for key in selected:
+        mod = MODULE_REGISTRY[key]
+        missing_hard = [d for d in mod["hard_deps"] if d not in selected]
+        if missing_hard:
+            warnings.append({
+                "module": key,
+                "missing_hard_deps": missing_hard,
+                "message": f"{mod['label']} requires {', '.join(MODULE_REGISTRY[d]['label'] for d in missing_hard)} to be selected for dependency validation."
+            })
+
+    message = f"Selected {len(selected)} modules"
+    if warnings:
+        message += f" ({len(warnings)} dependency warning{'s' if len(warnings) > 1 else ''})"
+
+    return {
+        "selected": list(selected),
+        "warnings": warnings,
+        "message": message
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# PROJECT LIFECYCLE & MAPPING ENGINE ENDPOINTS
+# ═══════════════════════════════════════════════════════════════════════
+
+DEFAULT_PRODUCT_MAPPINGS = [
+    {"entity_type": "product", "source_field": "Name", "destination_type": "DIRECT", "destination_field": "title", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Description", "destination_type": "DIRECT", "destination_field": "body_html", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Brand", "destination_type": "DIRECT", "destination_field": "vendor", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Categories", "destination_type": "DIRECT", "destination_field": "collections", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "SKU", "destination_type": "DIRECT", "destination_field": "sku", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Price", "destination_type": "DIRECT", "destination_field": "price", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Sale Price", "destination_type": "DIRECT", "destination_field": "sale_price", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Retail Price", "destination_type": "DIRECT", "destination_field": "compare_at_price", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "UPC/GTIN", "destination_type": "DIRECT", "destination_field": "barcode", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Weight", "destination_type": "DIRECT", "destination_field": "weight", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Width", "destination_type": "METAFIELD", "destination_field": "custom.width", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Height", "destination_type": "METAFIELD", "destination_field": "custom.height", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Depth", "destination_type": "METAFIELD", "destination_field": "custom.depth", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Warranty", "destination_type": "METAFIELD", "destination_field": "custom.warranty", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Availability text", "destination_type": "METAFIELD", "destination_field": "custom.availability", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Search Keywords", "destination_type": "TAG", "destination_field": "search_keywords", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Page Title", "destination_type": "DIRECT", "destination_field": "seo_title", "mapping_status": "approved"},
+    {"entity_type": "product", "source_field": "Meta Description", "destination_type": "DIRECT", "destination_field": "seo_description", "mapping_status": "approved"},
+]
+
+LIFECYCLE_PHASES_DEFINITION = [
+    {"id": 1, "name": "Connect", "description": "Configure and validate BigCommerce & Shopify connections.", "status": "PENDING"},
+    {"id": 2, "name": "Audit", "description": "Export counts, discover custom fields and features, and assess volumes.", "status": "PENDING"},
+    {"id": 3, "name": "Select scope", "description": "Choose migration modules and resolve dependency mappings.", "status": "PENDING"},
+    {"id": 4, "name": "Export", "description": "Export immutable BigCommerce raw data into JSONL checkpoints.", "status": "PENDING"},
+    {"id": 5, "name": "Normalize", "description": "Convert BigCommerce raw data to canonical platform-independent models.", "status": "PENDING"},
+    {"id": 6, "name": "Map", "description": "Apply direct and custom field mapping rules (e.g. metafields, tags).", "status": "PENDING"},
+    {"id": 7, "name": "Validate", "description": "Run automated verification checks to flag duplicates or invalid values.", "status": "PENDING"},
+    {"id": 8, "name": "Dry run", "description": "Generate Shopify payloads without executing mutations to preview output.", "status": "PENDING"},
+    {"id": 9, "name": "Test migration", "description": "Import a small subset of records and read back to verify correctness.", "status": "PENDING"},
+    {"id": 10, "name": "Full migration", "description": "Run the initial bulk import sequence in correct module order.", "status": "PENDING"},
+    {"id": 11, "name": "Delta migration", "description": "Import records created or updated after cutoff, sync inventory levels.", "status": "PENDING"},
+    {"id": 12, "name": "Cutover", "description": "Freeze source store, run final delta, import redirects, and point domain.", "status": "PENDING"},
+    {"id": 13, "name": "Reconciliation", "description": "Compare final counts and value mapping logs to compile sign-off report.", "status": "PENDING"},
+    {"id": 14, "name": "Archive", "description": "Revoke credentials, apply data retention policy, and archive project.", "status": "PENDING"},
+]
 
 @app.get("/api/projects/{project_id}/lifecycle")
-def get_lifecycle(project_id: str, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    db = get_db()
-    q = {"owner_id": user["_id"], "project_id": p["_id"]}
-    connected = db.connections.count_documents({**q, "validation_status": "VALID"}) >= 2
-    ran = db.runs.find_one({**q, "status": {"$in": ["completed", "completed_with_errors"]}}, {"_id": 1}) is not None
-    overrides = p.get("lifecycle_status") or {}
-    has_scope = bool(p.get("selected_modules"))
-    has_counts = bool(p.get("source_counts"))
-    out = []
-    prev_done = True
-    for pid, name, desc in LIFECYCLE:
-        if overrides.get(str(pid)) == "COMPLETE" or (ran and pid <= 10):
-            status = "COMPLETE"
-        elif pid == 1:
-            status = "COMPLETE" if connected else "ACTION_REQUIRED"
-        elif pid == 2:
-            status = "COMPLETE" if has_counts else ("ACTION_REQUIRED" if connected else "LOCKED")
-        elif pid == 3:
-            status = "COMPLETE" if has_scope and connected else ("ACTION_REQUIRED" if connected else "LOCKED")
-        else:
-            status = "PENDING" if prev_done else "LOCKED"
-        prev_done = status == "COMPLETE"
-        out.append({"id": pid, "name": name, "description": desc, "status": status})
-    return out
+def get_project_lifecycle(project_id: int, db: Session = Depends(get_db)):
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
 
+    lifecycle_state = project.lifecycle_status or {}
+
+    # Check connection status
+    bc_conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "bigcommerce",
+        ConnectionModel.validation_status == "VALID"
+    ).first()
+    sf_conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "shopify",
+        ConnectionModel.validation_status == "VALID"
+    ).first()
+    connections_valid = bc_conn is not None and sf_conn is not None
+
+    # Check if a completed migration job exists for the project
+    has_completed_job = db.query(MigrationJobModel).filter(
+        MigrationJobModel.project_id == project_id,
+        MigrationJobModel.status == "completed"
+    ).count() > 0
+
+    # Check if modules are selected
+    has_modules = len(project.selected_modules or []) > 0
+
+    # Check if mapping rules exist
+    has_mappings = db.query(MappingRuleModel).filter(MappingRuleModel.project_id == project_id).count() > 0
+
+    # Project in a completed or post-migration state
+    project_completed = project.status in ("COMPLETE", "DELTA_PENDING", "DELTA_RUNNING", "RECONCILIATION", "ARCHIVED")
+    project_past_audit = project.status in ("AUDIT_COMPLETE", "MAPPING_REQUIRED", "READY_FOR_TEST", "TEST_RUNNING", "TEST_REVIEW", "READY_FOR_FULL", "FULL_RUNNING", "COMPLETE", "DELTA_PENDING", "DELTA_RUNNING", "RECONCILIATION", "ARCHIVED")
+
+    def resolve_phase_status(phase_id):
+        """Determine phase status using: explicit overrides > auto-inference > sequential unlock."""
+        p_id = str(phase_id)
+
+        # 1. Explicit override from stored lifecycle_state always wins
+        if lifecycle_state.get(p_id) == "COMPLETE":
+            return "COMPLETE"
+
+        # 2. Auto-inference from actual project state and migration jobs
+        if phase_id == 1:
+            return "COMPLETE" if connections_valid else "ACTION_REQUIRED"
+
+        if phase_id == 2:
+            if project_past_audit or has_completed_job:
+                return "COMPLETE"
+            return "COMPLETE" if connections_valid and project_past_audit else ("ACTION_REQUIRED" if connections_valid else "LOCKED")
+
+        if phase_id == 3:
+            if has_completed_job or project_completed:
+                return "COMPLETE"
+            if has_modules:
+                return "COMPLETE"
+            return "ACTION_REQUIRED" if connections_valid else "LOCKED"
+
+        if phase_id == 4:  # Export
+            if has_completed_job or project_completed:
+                return "COMPLETE"
+            # Unlocked if scope is selected
+            return "PENDING" if has_modules else "LOCKED"
+
+        if phase_id == 5:  # Normalize
+            if has_completed_job or project_completed:
+                return "COMPLETE"
+            # Unlocked after export
+            prev_done = resolve_phase_status(4) == "COMPLETE"
+            return "PENDING" if prev_done else "LOCKED"
+
+        if phase_id == 6:  # Map
+            if has_completed_job or project_completed:
+                return "COMPLETE"
+            if has_mappings:
+                return "COMPLETE"
+            return "ACTION_REQUIRED" if has_modules else "LOCKED"
+
+        if phase_id == 7:  # Validate
+            if has_completed_job or project_completed:
+                return "COMPLETE"
+            prev_done = resolve_phase_status(6) == "COMPLETE"
+            return "PENDING" if prev_done else "LOCKED"
+
+        if phase_id == 8:  # Dry run
+            if has_completed_job or project_completed:
+                return "COMPLETE"
+            prev_done = resolve_phase_status(7) == "COMPLETE"
+            return "PENDING" if prev_done else "LOCKED"
+
+        if phase_id == 9:  # Test migration
+            if has_completed_job or project_completed:
+                return "COMPLETE"
+            prev_done = resolve_phase_status(8) == "COMPLETE"
+            return "PENDING" if prev_done else "LOCKED"
+
+        if phase_id == 10:  # Full migration
+            if has_completed_job or project_completed:
+                return "COMPLETE"
+            prev_done = resolve_phase_status(9) == "COMPLETE"
+            return "PENDING" if prev_done else "LOCKED"
+
+        if phase_id == 11:  # Delta migration
+            if project_completed:
+                return "COMPLETE"
+            return "PENDING" if (has_completed_job or resolve_phase_status(10) == "COMPLETE") else "LOCKED"
+
+        if phase_id == 12:  # Cutover
+            if project.status in ("RECONCILIATION", "ARCHIVED") or project_completed:
+                return "COMPLETE"
+            prev_done = resolve_phase_status(11) == "COMPLETE"
+            return "PENDING" if prev_done else "LOCKED"
+
+        if phase_id == 13:  # Reconciliation
+            if project.status == "ARCHIVED" or project_completed:
+                return "COMPLETE"
+            prev_done = resolve_phase_status(12) == "COMPLETE"
+            return "PENDING" if prev_done else "LOCKED"
+
+        if phase_id == 14:  # Archive
+            if project.status == "ARCHIVED":
+                return "COMPLETE"
+            prev_done = resolve_phase_status(13) == "COMPLETE"
+            return "PENDING" if prev_done else "LOCKED"
+
+        return "LOCKED"
+
+    # Calculate status for each phase
+    phases = []
+    for phase_def in LIFECYCLE_PHASES_DEFINITION:
+        phases.append({
+            "id": phase_def["id"],
+            "name": phase_def["name"],
+            "description": phase_def["description"],
+            "status": resolve_phase_status(phase_def["id"])
+        })
+
+    return phases
 
 @app.post("/api/projects/{project_id}/lifecycle/advance/{phase_id}")
-def advance_lifecycle(project_id: str, phase_id: int, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    if not 1 <= phase_id <= len(LIFECYCLE):
-        raise HTTPException(status_code=422, detail="Unknown phase.")
-    lifecycle = dict(p.get("lifecycle_status") or {})
-    lifecycle[str(phase_id)] = "COMPLETE"
-    status = p.get("status")
-    if phase_id == 14:
-        status = "ARCHIVED"
-    touch(p["_id"], lifecycle_status=lifecycle, status=status)
-    return {"message": f"Phase {phase_id} marked as complete.", "lifecycle_status": lifecycle, "project_status": status}
+def advance_project_lifecycle(project_id: int, phase_id: int, db: Session = Depends(get_db)):
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
 
+    # Create a NEW dict copy to ensure SQLAlchemy detects the JSON mutation
+    lifecycle_state = dict(project.lifecycle_status or {})
+    lifecycle_state[str(phase_id)] = "COMPLETE"
+    project.lifecycle_status = lifecycle_state
 
-class MappingRuleUpdate(BaseModel):
-    destination_type: Literal["DIRECT", "TAG", "METAFIELD", "METAOBJECT", "EXCLUDED", "MANUAL_REVIEW"]
-    destination_field: str | None = Field(default=None, max_length=200)
-    mapping_status: str | None = None
+    # Smart status advancement based on phase
+    if phase_id == 2:
+        if project.status in ("DRAFT", "CONNECTION_PENDING", "CONNECTION_VALIDATED"):
+            project.status = "AUDIT_COMPLETE"
+    elif phase_id == 3:
+        if project.status in ("DRAFT", "CONNECTION_PENDING", "CONNECTION_VALIDATED", "AUDIT_COMPLETE"):
+            project.status = "MAPPING_REQUIRED"
+    elif phase_id == 6:
+        if project.status in ("MAPPING_REQUIRED", "AUDIT_COMPLETE"):
+            project.status = "READY_FOR_TEST"
+    elif phase_id == 8:
+        if project.status in ("READY_FOR_TEST",):
+            project.status = "READY_FOR_TEST"
+    elif phase_id == 9:
+        if project.status in ("READY_FOR_TEST", "TEST_RUNNING", "TEST_REVIEW"):
+            project.status = "READY_FOR_FULL"
+    elif phase_id == 10:
+        project.status = "COMPLETE"
+    elif phase_id == 14:
+        project.status = "ARCHIVED"
 
+    # Use flag_modified to ensure SQLAlchemy detects the JSON change
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(project, "lifecycle_status")
+    
+    db.commit()
+    db.refresh(project)
+    return {"message": f"Phase {phase_id} marked as COMPLETE.", "lifecycle_status": project.lifecycle_status, "project_status": project.status}
 
-def _rule_view(r: dict) -> dict:
-    return {"id": r["_id"], "project_id": r["project_id"], "entity_type": r["entity_type"], "source_field": r["source_field"],
-            "destination_type": r["destination_type"], "destination_field": r.get("destination_field"),
-            "mapping_status": r.get("mapping_status", "approved")}
+@app.get("/api/projects/{project_id}/mappings", response_model=list[MappingRuleSchema])
+def get_project_mappings(project_id: int, db: Session = Depends(get_db)):
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
 
+    rules = db.query(MappingRuleModel).filter(MappingRuleModel.project_id == project_id).all()
+    if not rules:
+        rules = []
+        for default_rule in DEFAULT_PRODUCT_MAPPINGS:
+            db_rule = MappingRuleModel(
+                project_id=project_id,
+                entity_type=default_rule["entity_type"],
+                source_field=default_rule["source_field"],
+                destination_type=default_rule["destination_type"],
+                destination_field=default_rule["destination_field"],
+                mapping_status=default_rule["mapping_status"]
+            )
+            db.add(db_rule)
+            rules.append(db_rule)
+        db.commit()
+        for r in rules:
+            db.refresh(r)
 
-def _seed_rules(user: dict, project: dict) -> list[dict]:
-    now = utcnow()
-    docs = [{"_id": new_id(), "owner_id": user["_id"], "project_id": project["_id"], "entity_type": "product",
-             "source_field": s, "destination_type": t, "destination_field": f, "mapping_status": "approved",
-             "created_at": now, "updated_at": now} for s, t, f in DEFAULT_PRODUCT_MAPPINGS]
-    get_db().mapping_rules.insert_many(docs)
-    return docs
+    return rules
 
-
-@app.get("/api/projects/{project_id}/mappings")
-def get_mappings(project_id: str, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    rules = list(get_db().mapping_rules.find({"owner_id": user["_id"], "project_id": p["_id"]}))
-    return [_rule_view(r) for r in (rules or _seed_rules(user, p))]
-
-
-@app.put("/api/projects/{project_id}/mappings/{mapping_id}")
-def update_mapping(project_id: str, mapping_id: str, body: MappingRuleUpdate, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    db = get_db()
-    res = db.mapping_rules.update_one(
-        {"_id": mapping_id, "owner_id": user["_id"], "project_id": p["_id"]},
-        {"$set": {"destination_type": body.destination_type, "destination_field": body.destination_field,
-                  "mapping_status": body.mapping_status or "approved", "updated_at": utcnow()}},
-    )
-    if not res.matched_count:
+@app.put("/api/projects/{project_id}/mappings/{mapping_id}", response_model=MappingRuleSchema)
+def update_mapping_rule(project_id: int, mapping_id: int, update: MappingRuleUpdate, db: Session = Depends(get_db)):
+    rule = db.query(MappingRuleModel).filter(
+        MappingRuleModel.id == mapping_id,
+        MappingRuleModel.project_id == project_id
+    ).first()
+    if not rule:
         raise HTTPException(status_code=404, detail="Mapping rule not found.")
-    return _rule_view(db.mapping_rules.find_one({"_id": mapping_id}))
 
+    rule.destination_type = update.destination_type
+    rule.destination_field = update.destination_field
+    if update.mapping_status:
+        rule.mapping_status = update.mapping_status
+    rule.updated_at = datetime.datetime.utcnow()
+
+    db.commit()
+    db.refresh(rule)
+    return rule
 
 @app.post("/api/projects/{project_id}/mappings/reset")
-def reset_mappings(project_id: str, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    get_db().mapping_rules.delete_many({"owner_id": user["_id"], "project_id": p["_id"]})
-    _seed_rules(user, p)
-    return {"message": "Mappings reset to defaults."}
+def reset_project_mappings(project_id: int, db: Session = Depends(get_db)):
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    db.query(MappingRuleModel).filter(MappingRuleModel.project_id == project_id).delete()
+    db.commit()
+
+    rules = []
+    for default_rule in DEFAULT_PRODUCT_MAPPINGS:
+        db_rule = MappingRuleModel(
+            project_id=project_id,
+            entity_type=default_rule["entity_type"],
+            source_field=default_rule["source_field"],
+            destination_type=default_rule["destination_type"],
+            destination_field=default_rule["destination_field"],
+            mapping_status=default_rule["mapping_status"]
+        )
+        db.add(db_rule)
+        rules.append(db_rule)
+    db.commit()
+
+    return {"message": "Mappings reset to default settings."}
 
 
-# ═══ Live store access (requires this session's connection) ═════════════
-
-def live_bigcommerce(user: dict, project: dict, request: Request) -> BigCommerceService:
-    secret = _session_credentials(user, project["_id"], "bigcommerce", request.state.session)
-    if not secret:
-        raise HTTPException(status_code=409, detail={"code": "RECONNECT_BIGCOMMERCE", "message": "Reconnect BigCommerce to read live store data."})
-    return BigCommerceService(secret["store_hash"], secret.get("client_id", ""), secret["access_token"])
-
+# ═══════════════════════════════════════════════════════════════════════
+# PROJECT MIGRATION ENDPOINTS
+# ═══════════════════════════════════════════════════════════════════════
 
 @app.get("/api/projects/{project_id}/stats")
-async def project_stats(project_id: str, request: Request, refresh: bool = False, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    db = get_db()
-    session = request.state.session
-    bc_live = _session_credentials(user, p["_id"], "bigcommerce", session) is not None
-    sf_live = _session_credentials(user, p["_id"], "shopify", session) is not None
-    counts = p.get("source_counts")
-    counts_live = False
-    if bc_live and (refresh or not counts):
+async def get_project_stats(project_id: int, db: Session = Depends(get_db)):
+    """Get source store counts for a project."""
+    counts = {"products": 0, "categories": 0, "brands": 0, "customers": 0, "orders": 0}
+    bc_connected = False
+    sf_connected = False
+
+    bc_conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "bigcommerce"
+    ).first()
+    if bc_conn and bc_conn.validation_status == "VALID":
+        bc_connected = True
         try:
-            counts = await live_bigcommerce(user, p, request).get_counts()
-            touch(p["_id"], source_counts=counts, counts_fetched_at=utcnow())
-            counts_live = True
-        except ProviderError as exc:
-            if exc.needs_reconnect:
-                db.credentials.delete_many({"owner_id": user["_id"], "project_id": p["_id"], "platform": "bigcommerce", "scope": "session"})
-                bc_live = False
-    latest = db.runs.find_one({"owner_id": user["_id"], "project_id": p["_id"]}, sort=[("created_at", -1)])
-    return {"source_counts": counts or {}, "counts_live": counts_live, "counts_fetched_at": iso(p.get("counts_fetched_at")),
-            "bc_connected": bc_live, "sf_connected": sf_live, "latest_job": run_view(latest) if latest else None}
+            bc = BigCommerceService(
+                store_hash=bc_conn.bc_store_hash,
+                client_id=bc_conn.bc_client_id,
+                access_token=bc_conn.bc_access_token
+            )
+            counts = await bc.get_counts()
+        except Exception:
+            pass
 
+    sf_conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "shopify"
+    ).first()
+    if sf_conn and sf_conn.validation_status == "VALID":
+        sf_connected = True
 
-PREVIEW_METHODS = {"products": "get_products_page", "categories": "get_categories_page", "brands": "get_brands_page",
-                   "customers": "get_customers_page", "orders": "get_orders_page", "product_variants": "get_variants_page",
-                   "inventory": "get_inventory_page"}
+    # Get latest migration job stats
+    latest_job = db.query(MigrationJobModel).filter(
+        MigrationJobModel.project_id == project_id
+    ).order_by(MigrationJobModel.id.desc()).first()
 
-
-@app.get("/api/projects/{project_id}/preview/{entity}")
-async def preview(project_id: str, entity: str, request: Request, page: int = Query(1, ge=1, le=10000),
-                  limit: int = Query(20, ge=1, le=100), user: dict = Depends(require_user)):
-    if entity not in PREVIEW_METHODS:
-        raise HTTPException(status_code=404, detail="Unknown record type.")
-    p = owned_project(project_id, user)
-    bc = live_bigcommerce(user, p, request)
-    try:
-        return await getattr(bc, PREVIEW_METHODS[entity])(page=page, limit=limit)
-    except ProviderError as exc:
-        raise provider_http_error(exc)
-
-
-@app.get("/api/projects/{project_id}/export/csv")
-async def export_csv(project_id: str, request: Request, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    bc = live_bigcommerce(user, p, request)
-    try:
-        products = await bc.get_products(max_items=2000)
-    except ProviderError as exc:
-        raise provider_http_error(exc)
-    out = io.StringIO()
-    w = csv.writer(out)
-    w.writerow(["Product ID", "Name", "SKU", "Type", "Price", "Cost Price", "Retail Price", "Sale Price", "Weight", "Description",
-                "Categories (IDs)", "Brand ID", "Inventory Level", "Is Visible", "Date Created", "Date Modified",
-                "Images (URLs)", "Variants (SKUs)", "Custom Fields (Name:Value)"])
-
-    def cell(v: Any) -> Any:
-        # Neutralise spreadsheet formula injection.
-        return f"'{v}" if isinstance(v, str) and v[:1] in ("=", "+", "-", "@") else v
-
-    for prod in products:
-        w.writerow([cell(x) for x in [
-            prod.get("id"), prod.get("name", ""), prod.get("sku", ""), prod.get("type", ""), prod.get("price", 0),
-            prod.get("cost_price", 0), prod.get("retail_price", 0), prod.get("sale_price", 0), prod.get("weight", 0),
-            prod.get("description", ""), ",".join(str(c) for c in prod.get("categories") or []), prod.get("brand_id"),
-            prod.get("inventory_level", 0), prod.get("is_visible", True), prod.get("date_created", ""), prod.get("date_modified", ""),
-            ",".join(filter(None, ((i.get("url_zoom") or i.get("url_standard")) for i in prod.get("images") or []))),
-            ",".join(filter(None, (v.get("sku") for v in prod.get("variants") or []))),
-            ";".join(f"{c.get('name')}:{c.get('value')}" for c in prod.get("custom_fields") or [] if c.get("name")),
-        ]])
-    name = re.sub(r"[^A-Za-z0-9_-]+", "_", p["project_name"]).strip("_") or "project"
-    return StreamingResponse(io.BytesIO(out.getvalue().encode("utf-8")), media_type="text/csv",
-                             headers={"Content-Disposition": f'attachment; filename="{name}_bigcommerce_products.csv"'})
-
-
-# ═══ Migration runs ═════════════════════════════════════════════════════
-
-STATUS_TO_LEGACY = {"queued": "pending"}
-COUNT_KEYS = {"brands": "brands", "categories": "categories", "products": "products", "customers": "customers", "orders": "orders"}
-
-
-def run_view(run: dict) -> dict:
-    counts = run.get("counts") or {}
-    totals = run.get("totals") or {}
-    view: dict[str, Any] = {
-        "id": run["_id"],
-        "status": STATUS_TO_LEGACY.get(run["status"], run["status"]),
-        "run_type": run.get("run_type", "full"),
-        "stages": run.get("stages", []),
-        "stage_index": run.get("stage_index", 0),
-        "current_stage": run["stages"][run["stage_index"]] if run.get("stage_index", 0) < len(run.get("stages", [])) else None,
-        "created_at": iso(run.get("created_at")),
-        "started_at": iso(run.get("started_at")),
-        "completed_at": iso(run.get("finished_at")),
-        "heartbeat_at": iso(run.get("heartbeat_at")),
-        "pause_reason": run.get("pause_reason") if run["status"] == "paused" else None,
-        "error": run.get("error"),
-        "last_error": run.get("last_error") if run["status"] == "running" else None,
-        "totals_known": bool(totals),
-        "counts": counts,
-        "source_store": (run.get("source_identity") or {}).get("store_hash"),
-        "destination_store": (run.get("destination_identity") or {}).get("domain"),
+    return {
+        "source_counts": counts,
+        "bc_connected": bc_connected,
+        "sf_connected": sf_connected,
+        "latest_job": MigrationJobStatus.model_validate(latest_job) if latest_job else None,
     }
-    errors = warnings = skipped = 0
-    for ent in STAGES:
-        c = counts.get(ent, {})
-        processed = sum(c.values())
-        view[f"total_{ent}"] = totals.get(ent, 0)
-        view[f"migrated_{ent}"] = processed
-        errors += c.get("failed", 0)
-        warnings += c.get("needs_review", 0) + c.get("linked", 0)
-        skipped += c.get("already_migrated", 0) + c.get("skipped", 0)
-    view.update(total_errors=errors, total_warnings=warnings, total_skipped=skipped)
-    return view
 
 
-class MigrationRequest(BaseModel):
-    entities: list[str] = Field(default_factory=lambda: list(STAGES))
-    product_ids: list[int] | None = None
-    category_ids: list[int] | None = None
-    customer_ids: list[int] | None = None
-    order_ids: list[int] | None = None
-    confirmed: bool = False
+@app.post("/api/projects/{project_id}/migrate")
+def start_project_migration(
+    project_id: int,
+    migration_req: MigrationRequest = None,
+    background_tasks: BackgroundTasks = None,
+    db: Session = Depends(get_db)
+):
+    """Start a migration for a specific project."""
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
 
+    # Check for active migration
+    active_job = db.query(MigrationJobModel).filter(
+        MigrationJobModel.project_id == project_id,
+        MigrationJobModel.status == "running"
+    ).first()
+    if active_job:
+        raise HTTPException(status_code=400, detail="A migration is already in progress for this project.")
 
-async def _verify_live_connections(user: dict, project: dict, request: Request) -> tuple[dict, dict, dict, dict]:
-    """Re-check both stores right now and confirm they are still the project's stores."""
-    session = request.state.session
-    bc_secret = _session_credentials(user, project["_id"], "bigcommerce", session)
-    sf_secret = _session_credentials(user, project["_id"], "shopify", session)
-    missing = [n for n, s in (("BigCommerce", bc_secret), ("Shopify", sf_secret)) if not s]
-    if missing:
-        raise HTTPException(status_code=409, detail={"code": "RECONNECT_REQUIRED",
-                                                     "message": f"Reconnect {' and '.join(missing)} before starting store operations."})
-    try:
-        bc_ident = await BigCommerceService(bc_secret["store_hash"], bc_secret.get("client_id", ""), bc_secret["access_token"]).get_store_identity()
-        sf = ShopifyService(sf_secret["shop"], sf_secret.get("access_token"), client_id=sf_secret.get("client_id"), client_secret=sf_secret.get("client_secret"))
-        sf_ident = await sf.get_shop_identity()
-    except ProviderError as exc:
-        raise provider_http_error(exc)
-    pair = project.get("store_pair") or {}
-    if (pair.get("bc") or {}).get("store_id") != bc_ident["store_id"] or (pair.get("sf") or {}).get("shop_id") != sf_ident["shop_id"]:
-        raise HTTPException(status_code=409, detail={"code": "STORE_MISMATCH", "message": "The connected stores no longer match this project. Create a new project for a different store pair."})
-    return bc_secret, sf_secret, bc_ident, sf_ident
+    # Get connections
+    bc_conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "bigcommerce"
+    ).first()
+    sf_conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "shopify"
+    ).first()
 
+    if not bc_conn or not sf_conn:
+        raise HTTPException(status_code=400, detail="Both BigCommerce and Shopify connections required.")
 
-def _copy_credentials_to_run(user: dict, project: dict, run_id: str, bc_secret: dict, sf_secret: dict) -> None:
-    db = get_db()
-    now = utcnow()
-    expires = now + dt.timedelta(hours=settings.job_credential_ttl_hours)
-    for platform, secret in (("bigcommerce", bc_secret), ("shopify", sf_secret)):
-        db.credentials.insert_one({"_id": new_id(), "owner_id": user["_id"], "project_id": project["_id"], "platform": platform,
-                                   "scope": "run", "run_id": run_id, "secret": encrypt_secret(secret),
-                                   "created_at": now, "expires_at": expires})
+    # Create job
+    job = MigrationJobModel(project_id=project_id, status="pending")
+    db.add(job)
+    db.commit()
+    db.refresh(job)
 
-
-def _acquire_project_lock(project: dict, run_id: str) -> None:
-    db = get_db()
-    locked = db.projects.find_one_and_update({"_id": project["_id"], "owner_id": project["owner_id"], "active_run_id": None},
-                                             {"$set": {"active_run_id": run_id}})
-    if not locked:
-        active = db.runs.find_one({"_id": project.get("active_run_id")}) if project.get("active_run_id") else None
-        if active and active["status"] in ("queued", "running"):
-            raise HTTPException(status_code=409, detail="A migration is already running for this project.")
-        # The lock points at a finished run: take it over atomically.
-        if not db.projects.find_one_and_update({"_id": project["_id"], "active_run_id": project.get("active_run_id")},
-                                               {"$set": {"active_run_id": run_id}}):
-            raise HTTPException(status_code=409, detail="A migration is already starting for this project.")
-
-
-def _release_project_lock(project_id: str, run_id: str) -> None:
-    get_db().projects.update_one({"_id": project_id, "active_run_id": run_id}, {"$set": {"active_run_id": None}})
-
-
-@app.post("/api/projects/{project_id}/migrate", status_code=202)
-async def start_migration(project_id: str, body: MigrationRequest, request: Request, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    if not body.confirmed:
-        raise HTTPException(status_code=422, detail="Review the scope and confirm before starting.")
-    stages = [s for s in STAGES if s in set(body.entities)]
-    if not stages:
-        raise HTTPException(status_code=422, detail="Select at least one record type to migrate.")
-    db = get_db()
-    bc_secret, sf_secret, bc_ident, sf_ident = await _verify_live_connections(user, p, request)
-
-    if db.runs.find_one({"destination_key": sf_ident["shop_id"], "active": True}, {"_id": 1}):
-        raise HTTPException(status_code=409, detail="Another migration is currently writing to this Shopify store. Wait for it to finish.")
-
-    run_id = new_id()
-    _acquire_project_lock(p, run_id)
-    filters = {k: v for k, v in {"products": body.product_ids, "categories": body.category_ids,
-                                  "customers": body.customer_ids, "orders": body.order_ids}.items() if v}
-    now = utcnow()
-    run = {
-        "_id": run_id, "owner_id": user["_id"], "project_id": p["_id"],
-        "pair_key": _pair_key(p["store_pair"]), "destination_key": sf_ident["shop_id"],
-        "source_identity": bc_ident,
-        "destination_identity": sf_ident,
-        "status": "queued", "active": True, "run_type": "selected" if filters else "full",
-        "stages": stages, "stage_index": 0, "page": 1, "filters": filters,
-        "seq": 0, "log_seq": 0, "batches": 0, "lease_owner": None, "lease_expires": None,
-        "heartbeat_at": now, "created_at": now, "counts": {}, "totals": None, "cancel_requested": False,
+    bc_creds = {
+        "bc_store_hash": bc_conn.bc_store_hash,
+        "bc_client_id": bc_conn.bc_client_id,
+        "bc_access_token": bc_conn.bc_access_token
     }
-    try:
-        db.runs.insert_one(run)
-        _copy_credentials_to_run(user, p, run_id, bc_secret, sf_secret)
-    except Exception:
-        _release_project_lock(p["_id"], run_id)
-        raise
-    touch(p["_id"], status="FULL_RUNNING", selected_modules=stages if not filters else p.get("selected_modules"))
-    run_log(run_id, "INFO", f"Job queued by owner. Source {bc_ident['store_hash']} → destination {sf_ident['domain']}.")
-    warning = None
-    try:
-        await dispatcher.dispatch(run_id, 0)
-    except dispatcher.DispatchError:
-        warning = "The job is saved but the worker could not be scheduled yet. It will start automatically when the queue recovers."
-    return {"job_id": run_id, "status": "pending", "project_id": p["_id"], "warning": warning}
+    sf_creds = {
+        "sf_store_name": sf_conn.sf_store_name,
+        "sf_access_token": sf_conn.sf_access_token
+    }
+
+    migration_config = None
+    if migration_req:
+        migration_config = {
+            "entities": migration_req.entities,
+            "product_ids": migration_req.product_ids,
+            "category_ids": migration_req.category_ids,
+            "customer_ids": migration_req.customer_ids,
+            "order_ids": migration_req.order_ids,
+        }
+
+    migrator = MigrationService(job.id)
+    background_tasks.add_task(migrator.run_migration, bc_creds, sf_creds, migration_config)
+
+    # Update project status
+    project.status = "FULL_RUNNING"
+    db.commit()
+
+    return {"job_id": job.id, "status": "pending", "project_id": project_id}
 
 
 @app.get("/api/projects/{project_id}/migration/status")
-async def migration_status(project_id: str, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    db = get_db()
-    run = db.runs.find_one({"owner_id": user["_id"], "project_id": p["_id"]}, sort=[("created_at", -1)])
-    if not run:
+def get_project_migration_status(project_id: int, db: Session = Depends(get_db)):
+    """Get migration status for a specific project."""
+    latest_job = db.query(MigrationJobModel).filter(
+        MigrationJobModel.project_id == project_id
+    ).order_by(MigrationJobModel.id.desc()).first()
+
+    if not latest_job:
         return {"status": "idle", "job": None, "logs": []}
-    if run["status"] in ("queued", "running") and settings.queue_backend != "manual":
-        # Server-side self-healing: if the worker vanished, schedule it again via the queue.
-        stale = utcnow() - dt.timedelta(seconds=max(settings.lease_seconds, settings.batch_time_budget) * 2)
-        if run.get("dispatch_pending") or (run.get("heartbeat_at") and run["heartbeat_at"] < stale and
-                                           (not run.get("lease_expires") or run["lease_expires"] <= utcnow())):
-            await dispatcher.recover_stalled(limit=5)
-    if run["status"] in TERMINAL or run["status"] == "paused":
-        _release_project_lock(p["_id"], run["_id"])
-    logs = list(db.logs.find({"run_id": run["_id"]}).sort("seq", -1).limit(50))
+
+    logs = db.query(LogModel).filter(LogModel.job_id == latest_job.id).order_by(LogModel.timestamp.desc()).limit(50).all()
     logs.reverse()
-    return {"status": STATUS_TO_LEGACY.get(run["status"], run["status"]), "job": run_view(run),
-            "logs": [_log_view(l) for l in logs], "server_time": iso(utcnow())}
+
+    return {
+        "status": latest_job.status,
+        "job": MigrationJobStatus.model_validate(latest_job),
+        "logs": [LogSchema.model_validate(log) for log in logs]
+    }
 
 
-def _log_view(l: dict) -> dict:
-    return {"id": l["seq"], "seq": l["seq"], "timestamp": iso(l["timestamp"]), "level": l["level"], "message": l["message"]}
-
-
-@app.get("/api/projects/{project_id}/runs")
-def list_runs(project_id: str, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    runs = get_db().runs.find({"owner_id": user["_id"], "project_id": p["_id"]}).sort("created_at", -1).limit(50)
-    return [run_view(r) for r in runs]
-
-
-@app.get("/api/projects/{project_id}/runs/{run_id}")
-def get_run(project_id: str, run_id: str, user: dict = Depends(require_user)):
-    return run_view(owned_run(owned_project(project_id, user), run_id))
-
-
-@app.get("/api/projects/{project_id}/runs/{run_id}/logs")
-def run_logs(project_id: str, run_id: str, after: int = Query(0, ge=0), limit: int = Query(200, ge=1, le=500),
-             user: dict = Depends(require_user)):
-    run = owned_run(owned_project(project_id, user), run_id)
-    logs = list(get_db().logs.find({"run_id": run["_id"], "seq": {"$gt": after}}).sort("seq", 1).limit(limit))
-    return {"logs": [_log_view(l) for l in logs], "next_after": logs[-1]["seq"] if logs else after,
-            "has_more": len(logs) == limit}
-
-
-@app.get("/api/projects/{project_id}/runs/{run_id}/items")
-def run_items(project_id: str, run_id: str, outcome: str = Query("failed"), limit: int = Query(100, ge=1, le=500),
-              user: dict = Depends(require_user)):
-    run = owned_run(owned_project(project_id, user), run_id)
-    rows = get_db().run_items.find({"run_id": run["_id"], "outcome": outcome}).limit(limit)
-    return [{"entity": r["entity"], "source_id": r["source_id"], "outcome": r["outcome"], "message": r.get("message"),
-             "destination_id": r.get("destination_id")} for r in rows]
-
-
-@app.post("/api/projects/{project_id}/runs/{run_id}/cancel")
 @app.post("/api/projects/{project_id}/migration/cancel")
-def cancel_run(project_id: str, request: Request, run_id: str | None = None, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    db = get_db()
-    run = owned_run(p, run_id) if run_id else db.runs.find_one(
-        {"owner_id": user["_id"], "project_id": p["_id"], "status": {"$in": ["queued", "running", "paused"]}}, sort=[("created_at", -1)])
-    if not run or run["status"] in TERMINAL:
-        raise HTTPException(status_code=400, detail="No active migration to cancel.")
-    if run["status"] == "paused" or (run["status"] == "queued" and not run.get("lease_owner")):
-        db.runs.update_one({"_id": run["_id"]}, {"$set": {"status": "cancelled", "cancel_requested": True, "active": False,
-                                                          "finished_at": utcnow()}, "$inc": {"seq": 1}})
-        delete_run_credentials(run["_id"])
-        _release_project_lock(p["_id"], run["_id"])
-        run_log(run["_id"], "WARNING", "Migration was cancelled before more records were written.")
-    else:
-        db.runs.update_one({"_id": run["_id"]}, {"$set": {"cancel_requested": True}})
-        run_log(run["_id"], "WARNING", "Cancellation requested; stopping after the current record.")
+def cancel_project_migration(project_id: int, db: Session = Depends(get_db)):
+    """Cancel the active migration job for a specific project."""
+    active_job = db.query(MigrationJobModel).filter(
+        MigrationJobModel.project_id == project_id,
+        MigrationJobModel.status == "running"
+    ).first()
+    if not active_job:
+        raise HTTPException(status_code=400, detail="No active migration to cancel for this project.")
+
+    active_job.status = "cancelled"
+    db.commit()
+
+    # Flag in global CANCELLED_JOBS dictionary
+    CANCELLED_JOBS[active_job.id] = True
+
     return {"message": "Cancellation request submitted."}
 
 
-@app.post("/api/projects/{project_id}/runs/{run_id}/resume", status_code=202)
-async def resume_run(project_id: str, run_id: str, request: Request, user: dict = Depends(require_user)):
-    p = owned_project(project_id, user)
-    run = owned_run(p, run_id)
-    if run["status"] not in ("paused", "failed"):
-        raise HTTPException(status_code=409, detail="Only paused or stopped jobs can be resumed.")
-    bc_secret, sf_secret, bc_ident, sf_ident = await _verify_live_connections(user, p, request)
-    if run.get("pair_key") != _pair_key(p.get("store_pair") or {}) or run.get("destination_key") != sf_ident["shop_id"]:
-        raise HTTPException(status_code=409, detail={"code": "STORE_MISMATCH", "message": "These stores differ from the ones this job started with."})
-    db = get_db()
-    if db.runs.find_one({"destination_key": sf_ident["shop_id"], "active": True, "_id": {"$ne": run_id}}, {"_id": 1}):
-        raise HTTPException(status_code=409, detail="Another migration is currently writing to this Shopify store.")
-    _acquire_project_lock(p, run_id)
-    delete_run_credentials(run_id)
-    _copy_credentials_to_run(user, p, run_id, bc_secret, sf_secret)
-    updated = db.runs.find_one_and_update(
-        {"_id": run_id, "status": {"$in": ["paused", "failed"]}},
-        {"$set": {"status": "queued", "active": True, "pause_reason": None, "error": None, "retry_streak": 0,
-                  "cancel_requested": False, "finished_at": None, "lease_owner": None, "lease_expires": None,
-                  "heartbeat_at": utcnow()}, "$inc": {"seq": 1}},
-        return_document=True,
+# ═══════════════════════════════════════════════════════════════════════
+# LEGACY ENDPOINTS (preserved for backward compatibility)
+# ═══════════════════════════════════════════════════════════════════════
+
+@app.post("/api/settings", response_model=ConnectionTestResult)
+async def test_settings(settings: SettingsSchema, db: Session = Depends(get_db)):
+    """Test connections for both platforms directly without project context."""
+    bc_connected = False
+    counts = {}
+    error_msg = None
+    
+    # Check if BigCommerce credentials are provided and not placeholders
+    has_bc = (
+        settings.bc_store_hash and 
+        settings.bc_store_hash.strip() != "placeholder" and
+        settings.bc_client_id and 
+        settings.bc_client_id.strip() != "placeholder" and
+        settings.bc_access_token and 
+        settings.bc_access_token.strip() != "placeholder"
     )
-    if not updated:
-        raise HTTPException(status_code=409, detail="This job changed state; refresh and try again.")
-    touch(p["_id"], status="FULL_RUNNING")
-    run_log(run_id, "INFO", "Resumed by owner from the last checkpoint. Already migrated records will be skipped.")
+    
+    if has_bc:
+        try:
+            bc = BigCommerceService(
+                store_hash=settings.bc_store_hash,
+                client_id=settings.bc_client_id,
+                access_token=settings.bc_access_token
+            )
+            bc_connected = await bc.test_connection()
+        except Exception as e:
+            logger.error(f"BigCommerce settings validation error: {e}")
+            bc_connected = False
+            error_msg = f"BigCommerce: {str(e)}"
+
+    # Check if Shopify credentials are provided and not placeholders
+    has_sf = (
+        settings.sf_store_name and 
+        settings.sf_store_name.strip() != "placeholder" and
+        settings.sf_access_token and 
+        settings.sf_access_token.strip() != "placeholder"
+    )
+    
+    sf_connected = False
+    if has_sf:
+        try:
+            sf = ShopifyService(
+                store_name=settings.sf_store_name,
+                access_token=settings.sf_access_token
+            )
+            sf.validate_credentials()
+            sf_connected = await sf.test_connection()
+        except Exception as e:
+            logger.error(f"Shopify settings validation error: {e}")
+            sf_connected = False
+            error_msg = f"Shopify: {str(e)}" if not error_msg else f"{error_msg} | Shopify: {str(e)}"
+
+    return ConnectionTestResult(
+        bc_connected=bc_connected,
+        sf_connected=sf_connected,
+        counts=counts,
+        error=error_msg
+    )
+
+# ─── Preview / Data Browse Endpoints ─────────────────────────────────
+
+@app.get("/api/preview/products", response_model=PreviewPage)
+async def preview_products(
+    project_id: int = Query(...),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db)
+):
+    """Browse BigCommerce products with pagination."""
+    bc = _get_bc_client_from_project(db, project_id)
+    return await bc.get_products_page(page=page, limit=limit)
+
+@app.get("/api/preview/categories", response_model=PreviewPage)
+async def preview_categories(
+    project_id: int = Query(...),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db)
+):
+    """Browse BigCommerce categories with pagination."""
+    bc = _get_bc_client_from_project(db, project_id)
+    return await bc.get_categories_page(page=page, limit=limit)
+
+@app.get("/api/preview/brands", response_model=PreviewPage)
+async def preview_brands(
+    project_id: int = Query(...),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db)
+):
+    """Browse BigCommerce brands with pagination."""
+    bc = _get_bc_client_from_project(db, project_id)
+    return await bc.get_brands_page(page=page, limit=limit)
+
+@app.get("/api/preview/customers", response_model=PreviewPage)
+async def preview_customers(
+    project_id: int = Query(...),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db)
+):
+    """Browse BigCommerce customers with pagination."""
+    bc = _get_bc_client_from_project(db, project_id)
+    return await bc.get_customers_page(page=page, limit=limit)
+
+@app.get("/api/preview/orders", response_model=PreviewPage)
+async def preview_orders(
+    project_id: int = Query(...),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db)
+):
+    """Browse BigCommerce orders with pagination."""
+    bc = _get_bc_client_from_project(db, project_id)
+    return await bc.get_orders_page(page=page, limit=limit)
+
+@app.get("/api/preview/product_variants", response_model=PreviewPage)
+async def preview_product_variants(
+    project_id: int = Query(...),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db)
+):
+    """Browse BigCommerce product variants with pagination."""
+    bc = _get_bc_client_from_project(db, project_id)
+    return await bc.get_variants_page(page=page, limit=limit)
+
+@app.get("/api/preview/inventory", response_model=PreviewPage)
+async def preview_inventory(
+    project_id: int = Query(...),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db)
+):
+    """Browse BigCommerce inventory with pagination."""
+    bc = _get_bc_client_from_project(db, project_id)
+    return await bc.get_inventory_page(page=page, limit=limit)
+
+# ─── Migration Endpoints ─────────────────────────────────────────────
+
+# Legacy non-project migration endpoints removed
+
+# ─── Shopify OAuth Flow ──────────────────────────────────────────────
+
+SHOPIFY_CLIENT_ID = os.environ.get("SHOPIFY_CLIENT_ID", "")
+SHOPIFY_CLIENT_SECRET = os.environ.get("SHOPIFY_CLIENT_SECRET", "")
+SHOPIFY_SCOPES = os.environ.get("SHOPIFY_SCOPES", "read_products,write_products,read_customers,write_customers,read_orders,write_orders,read_inventory,write_inventory")
+APP_URL = os.environ.get("APP_URL", "http://localhost:8000")
+SHOPIFY_REDIRECT_URI = os.environ.get("SHOPIFY_REDIRECT_URI", f"{APP_URL}/api/shopify/callback")
+_oauth_states: dict = {}
+
+
+def verify_shopify_hmac(query_params: dict) -> bool:
+    """Verify HMAC signature from Shopify to ensure request authenticity."""
+    hmac_value = query_params.get("hmac")
+    if not hmac_value:
+        return False
+    # Build the message by sorting params (excluding hmac)
+    params = {k: v for k, v in query_params.items() if k != "hmac"}
+    sorted_params = "&".join(f"{k}={v}" for k, v in sorted(params.items()))
+    digest = hmac.new(
+        SHOPIFY_CLIENT_SECRET.encode("utf-8"),
+        sorted_params.encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(digest, hmac_value)
+
+
+@app.get("/api/shopify/install")
+async def shopify_install(shop: str = Query(...), db: Session = Depends(get_db)):
+    """
+    Standard Shopify app install entry point.
+    Any store owner visits: /api/shopify/install?shop=their-store.myshopify.com
+    This redirects to Shopify's OAuth consent screen.
+    After install, a project is auto-created for the store.
+    """
+    import urllib.parse
+
+    # Normalize the shop domain
+    shop = clean_shopify_store_name(shop)
+    if not shop or not shop.endswith(".myshopify.com"):
+        raise HTTPException(status_code=400, detail="Invalid shop domain. Please use: your-store.myshopify.com")
+
+    # Generate state with install marker
+    state = f"install|{shop}|{secrets.token_hex(16)}"
+    _oauth_states[state] = True
+
+    encoded_state = urllib.parse.quote(state)
+    encoded_redirect_uri = urllib.parse.quote(SHOPIFY_REDIRECT_URI)
+
+    auth_url = (
+        f"https://{shop}/admin/oauth/authorize"
+        f"?client_id={SHOPIFY_CLIENT_ID}"
+        f"&scope={SHOPIFY_SCOPES}"
+        f"&redirect_uri={encoded_redirect_uri}"
+        f"&state={encoded_state}"
+    )
+    return RedirectResponse(url=auth_url)
+
+
+@app.get("/api/shopify/auth")
+async def shopify_auth(
+    project_id: int,
+    shop: Optional[str] = None,
+    redirect_back: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """Start Shopify OAuth — redirects to Shopify authorization page."""
+    import urllib.parse
+
+    # Find connection for project to get store name
+    conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "shopify"
+    ).first()
+    
+    # Determine store: from query param, then from connection, then error
+    store = None
+    if shop:
+        store = clean_shopify_store_name(shop)
+    elif conn and conn.sf_store_name:
+        store = clean_shopify_store_name(conn.sf_store_name)
+    
+    if not store or not store.endswith(".myshopify.com"):
+        raise HTTPException(
+            status_code=400, 
+            detail="Shopify store name is required. Please enter your store name (e.g., my-store.myshopify.com) before connecting via OAuth."
+        )
+
+    state = f"{project_id}|{secrets.token_hex(16)}"
+    if redirect_back:
+        state = f"{project_id}|{redirect_back}|{secrets.token_hex(16)}"
+    _oauth_states[state] = True
+
+    encoded_state = urllib.parse.quote(state)
+    encoded_redirect_uri = urllib.parse.quote(SHOPIFY_REDIRECT_URI)
+
+    auth_url = (
+        f"https://{store}/admin/oauth/authorize"
+        f"?client_id={SHOPIFY_CLIENT_ID}"
+        f"&scope={SHOPIFY_SCOPES}"
+        f"&redirect_uri={encoded_redirect_uri}"
+        f"&state={encoded_state}"
+    )
+    return RedirectResponse(url=auth_url)
+
+
+@app.get("/api/shopify/callback")
+async def shopify_callback(
+    code: str = Query(...),
+    state: str = Query(...),
+    shop: str = Query(...),
+    db: Session = Depends(get_db)
+):
+    """Handle Shopify OAuth callback — exchange code for permanent access token."""
+    if state not in _oauth_states:
+        raise HTTPException(status_code=400, detail="Invalid OAuth state")
+    del _oauth_states[state]
+
+    # Parse state to determine flow type
+    parts = state.split("|")
+    is_install_flow = parts[0] == "install"
+    
+    if is_install_flow:
+        # Install flow: state = "install|shop_domain|nonce"
+        # We need to create a project for the new store
+        project_id = None
+        redirect_back = "/"
+    else:
+        # Existing project OAuth flow: state = "project_id|nonce" or "project_id|redirect_back|nonce"
+        try:
+            project_id = int(parts[0])
+            redirect_back = "/"
+            if len(parts) == 3:
+                redirect_back = parts[1]
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid OAuth state formatting")
+
+    # Exchange authorization code for access token
+    async with httpx_client.AsyncClient(timeout=15.0) as client:
+        res = await client.post(
+            f"https://{shop}/admin/oauth/access_token",
+            json={
+                "client_id": SHOPIFY_CLIENT_ID,
+                "client_secret": SHOPIFY_CLIENT_SECRET,
+                "code": code
+            }
+        )
+
+    if res.status_code != 200:
+        return HTMLResponse(
+            content=(
+                "<html><body style='background:#111;color:#f44;font-family:sans-serif;padding:40px;'>"
+                f"<h1>❌ Failed to connect Shopify</h1><pre>{res.text}</pre></body></html>"
+            ),
+            status_code=400
+        )
+
+    access_token = res.json().get("access_token")
+    if not access_token:
+        raise HTTPException(status_code=400, detail="No access_token in response")
+
+    store_name = shop.replace(".myshopify.com", "")
+
+    # For install flow: auto-create a project for this store
+    if is_install_flow:
+        # Check if a project already exists for this store
+        existing_conn = db.query(ConnectionModel).filter(
+            ConnectionModel.platform == "shopify",
+            ConnectionModel.sf_store_name == store_name
+        ).first()
+        
+        if existing_conn:
+            # Update existing connection with new token
+            project_id = existing_conn.project_id
+            existing_conn.sf_access_token = access_token
+            existing_conn.validation_status = "VALID"
+            existing_conn.store_name_display = store_name
+            existing_conn.store_domain = f"{store_name}.myshopify.com"
+            existing_conn.last_validated_at = datetime.datetime.utcnow()
+            existing_conn.validation_error = None
+            db.commit()
+        else:
+            # Create new project for this store
+            new_project = ProjectModel(
+                project_name=f"{store_name} Migration",
+                project_code=f"PRJ-{secrets.token_hex(4).upper()}",
+                source_platform="bigcommerce",
+                destination_platform="shopify",
+                status="CONNECTION_PENDING",
+                notes=f"Auto-created via Shopify app install for {shop}"
+            )
+            db.add(new_project)
+            db.commit()
+            db.refresh(new_project)
+            project_id = new_project.id
+
+            # Create shopify connection
+            conn = ConnectionModel(
+                project_id=project_id,
+                platform="shopify",
+                sf_store_name=store_name,
+                sf_access_token=access_token,
+                validation_status="VALID",
+                store_name_display=store_name,
+                store_domain=f"{store_name}.myshopify.com",
+                last_validated_at=datetime.datetime.utcnow()
+            )
+            db.add(conn)
+            db.commit()
+
+        logger.info(f"Shopify app installed for shop {shop}, project {project_id}")
+
+        # Redirect to the app frontend
+        frontend_url = APP_URL
+        return HTMLResponse(content=f"""
+        <html><body style="background:#0a0a0a;color:#0f8;font-family:sans-serif;
+            display:flex;align-items:center;justify-content:center;height:100vh;">
+        <div style="text-align:center;">
+            <h1 style="font-size:3rem;">✅ App Installed Successfully!</h1>
+            <p style="font-size:1.2rem;color:#aaa;">StoreMigrate has been connected to <strong style="color:#0f8;">{shop}</strong></p>
+            <p style="font-size:1rem;color:#666;">A migration project has been created for your store. Redirecting…</p>
+            <script>setTimeout(()=>window.location.href='{frontend_url}',3000);</script>
+        </div>
+        </body></html>
+        """)
+
+    # ── Existing project OAuth flow ──
+    conn = db.query(ConnectionModel).filter(
+        ConnectionModel.project_id == project_id,
+        ConnectionModel.platform == "shopify"
+    ).first()
+    
+    if not conn:
+        conn = ConnectionModel(
+            project_id=project_id,
+            platform="shopify",
+            validation_status="NOT_TESTED"
+        )
+        db.add(conn)
+
+    conn.sf_store_name = store_name
+    conn.sf_access_token = access_token
+    conn.validation_status = "VALID"
+    conn.store_name_display = store_name
+    conn.store_domain = f"{store_name}.myshopify.com"
+    conn.last_validated_at = datetime.datetime.utcnow()
+    conn.validation_error = None
+
+    # Update project status if both connections valid
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    if project:
+        bc_conn = db.query(ConnectionModel).filter(
+            ConnectionModel.project_id == project_id,
+            ConnectionModel.platform == "bigcommerce",
+            ConnectionModel.validation_status == "VALID"
+        ).first()
+        if bc_conn and project.status in ("DRAFT", "CONNECTION_PENDING"):
+            project.status = "CONNECTION_VALIDATED"
+
+    db.commit()
+
+    logger.info(f"Shopify OAuth successful for project {project_id}, shop {shop}, token saved.")
+
+    return HTMLResponse(content=f"""
+    <html><body style="background:#0a0a0a;color:#0f8;font-family:sans-serif;
+        display:flex;align-items:center;justify-content:center;height:100vh;">
+    <div style="text-align:center;">
+        <h1 style="font-size:3rem;">✅ Shopify Connected!</h1>
+        <p style="font-size:1.2rem;color:#aaa;">Access token saved to project. Redirecting to app…</p>
+        <script>setTimeout(()=>window.location.href='{redirect_back}',3000);</script>
+    </div>
+    </body></html>
+    """)
+@app.get("/api/projects/{project_id}/export/csv")
+async def export_project_csv(project_id: int, db: Session = Depends(get_db)):
+    """Export BigCommerce products to CSV and return as direct download."""
     try:
-        await dispatcher.dispatch(run_id, updated["seq"])
-    except dispatcher.DispatchError:
-        pass
-    return {"job_id": run_id, "status": "pending"}
+        bc = _get_bc_client_from_project(db, project_id)
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to initialize BigCommerce client: {str(e)}")
+
+    try:
+        products = await bc.get_products()
+    except Exception as e:
+        logger.error(f"Error fetching products from BigCommerce for project {project_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to fetch products from BigCommerce: {str(e)}")
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+
+    headers = [
+        "Product ID", "Name", "SKU", "Type", "Price", "Cost Price", "Retail Price", "Sale Price",
+        "Weight", "Description", "Categories (IDs)", "Brand ID", "Inventory Level", "Is Visible",
+        "Date Created", "Date Modified", "Images (URLs)", "Variants (SKUs)", "Custom Fields (Name:Value)"
+    ]
+    writer.writerow(headers)
+
+    for p in products:
+        cats = ",".join(str(c) for c in p.get("categories", []))
+        
+        images_list = p.get("images", [])
+        image_urls = []
+        for img in images_list:
+            url = img.get("url_zoom") or img.get("url_standard") or img.get("url_thumbnail")
+            if url:
+                image_urls.append(url)
+        images_str = ",".join(image_urls)
+        
+        variants_list = p.get("variants", [])
+        variant_skus = []
+        for var in variants_list:
+            v_sku = var.get("sku")
+            if v_sku:
+                variant_skus.append(v_sku)
+        variants_str = ",".join(variant_skus)
+        
+        custom_fields_list = p.get("custom_fields", [])
+        custom_fields_strs = []
+        for cf in custom_fields_list:
+            cf_name = cf.get("name")
+            cf_val = cf.get("value")
+            if cf_name and cf_val:
+                custom_fields_strs.append(f"{cf_name}:{cf_val}")
+        custom_fields_str = ";".join(custom_fields_strs)
+
+        row = [
+            p.get("id"),
+            p.get("name", ""),
+            p.get("sku", ""),
+            p.get("type", ""),
+            p.get("price", 0.0),
+            p.get("cost_price", 0.0),
+            p.get("retail_price", 0.0),
+            p.get("sale_price", 0.0),
+            p.get("weight", 0.0),
+            p.get("description", ""),
+            cats,
+            p.get("brand_id"),
+            p.get("inventory_level", 0),
+            p.get("is_visible", True),
+            p.get("date_created", ""),
+            p.get("date_modified", ""),
+            images_str,
+            variants_str,
+            custom_fields_str
+        ]
+        writer.writerow(row)
+
+    output.seek(0)
+    csv_data = output.getvalue()
+    
+    project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
+    proj_name = "project"
+    if project and project.project_name:
+        proj_name = "".join(c for c in project.project_name if c.isalnum() or c in (' ', '_', '-')).strip().replace(' ', '_')
+    
+    filename = f"{proj_name}_bigcommerce_products.csv"
+    
+    return StreamingResponse(
+        io.BytesIO(csv_data.encode('utf-8')),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"}
+    )
 
 
-# ═══ Internal: scheduled recovery sweep ═════════════════════════════════
+# --- Serving Frontend (Production) ---
 
-@app.api_route("/api/internal/recover", methods=["GET", "POST"])
-async def recover(request: Request):
-    secret = settings.cron_secret
-    if not secret or not hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {secret}"):
-        return JSONResponse({"detail": "Unauthorized"}, status_code=401)
-    n = await dispatcher.recover_stalled()
-    return {"redispatched": n}
+FRONTEND_DIST = "frontend/dist"
 
-
-# ═══ Frontend (local production mode; on Vercel the CDN serves /public) ══
-
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _frontend_index() -> str | None:
-    for candidate in (os.path.join(_ROOT, "public", "index.html"), os.path.join(_ROOT, "frontend", "dist", "index.html")):
-        if os.path.exists(candidate):
-            return candidate
-    return None
-
-
-@app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"], include_in_schema=False)
-def api_not_found(rest: str):
-    raise HTTPException(status_code=404, detail="API route not found.")
-
-
-if not os.environ.get("VERCEL"):
-    _index = _frontend_index()
-    if _index:
-        from fastapi.staticfiles import StaticFiles
-
-        _dist = os.path.dirname(_index)
-        if os.path.isdir(os.path.join(_dist, "assets")):
-            app.mount("/assets", StaticFiles(directory=os.path.join(_dist, "assets")), name="assets")
-
-        @app.get("/{rest:path}", include_in_schema=False)
-        def spa(rest: str):
-            candidate = os.path.normpath(os.path.join(_dist, rest))
-            if rest and candidate.startswith(_dist) and os.path.isfile(candidate):
-                return FileResponse(candidate)
-            return FileResponse(_index, headers={"Cache-Control": "no-cache"})
+if os.path.exists(FRONTEND_DIST):
+    app.mount("/assets", StaticFiles(directory=f"{FRONTEND_DIST}/assets"), name="assets")
+    
+    @app.get("/{rest_of_path:path}")
+    def serve_frontend(rest_of_path: str):
+        # Serve index.html for root and client routes
+        index_file = os.path.join(FRONTEND_DIST, "index.html")
+        if rest_of_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API route not found.")
+        return FileResponse(index_file)
+else:
+    @app.get("/")
+    def read_root():
+        return {"message": "FastAPI is running. Frontend has not been built yet."}
