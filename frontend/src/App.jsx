@@ -1017,8 +1017,18 @@ function App() {
         project = await projRes.json();
       }
 
+      // Save each connection, then run the project-level test so it is marked connected
+      // (starting a migration requires both connections to be tested).
+      const saveAndValidate = async res => {
+        if (!res.ok) return;
+        const conn = await res.json();
+        await fetch(`${API_BASE}/api/projects/${project.id}/connections/${conn.id}/validate`, {
+          method: 'POST',
+        });
+      };
+
       if (wizardData.bc_store_hash) {
-        await fetch(`${API_BASE}/api/projects/${project.id}/connections`, {
+        const bcRes = await fetch(`${API_BASE}/api/projects/${project.id}/connections`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1028,10 +1038,11 @@ function App() {
             bc_access_token: wizardData.bc_access_token,
           }),
         });
+        await saveAndValidate(bcRes);
       }
 
       if (wizardData.sf_store_name) {
-        await fetch(`${API_BASE}/api/projects/${project.id}/connections`, {
+        const sfRes = await fetch(`${API_BASE}/api/projects/${project.id}/connections`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1040,6 +1051,7 @@ function App() {
             sf_access_token: wizardData.sf_access_token,
           }),
         });
+        await saveAndValidate(sfRes);
       }
 
       if (wizardModules.length > 0) {

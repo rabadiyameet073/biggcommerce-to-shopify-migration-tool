@@ -16,6 +16,7 @@ import {
 import { ModuleScopeGrid } from './ModuleScopeGrid';
 import {
   SecretField,
+  ShopifyCredentialInput,
   ShopifyTokenGuide,
   StatusBadge,
   TransferSummary,
@@ -455,20 +456,11 @@ export default function OverviewView({
               </span>
             </div>
 
-            <SecretField
-              id="ov-sf-token"
-              label="Admin access token"
+            <ShopifyCredentialInput
+              idPrefix="ov-sf"
               value={projectSfAccessToken}
               onChange={e => setProjectSfAccessToken(e.target.value)}
-              placeholder="shpat_..."
-              hint={
-                <>
-                  Starts with <code>shpat_</code>
-                </>
-              }
-              hintId="ov-sf-token-hint"
               error={sfValidationError}
-              errorId="ov-sf-token-err"
             />
 
             <ShopifyTokenGuide />

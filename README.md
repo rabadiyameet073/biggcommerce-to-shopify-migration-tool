@@ -116,23 +116,30 @@ Shopify API version, or turn on the optional "Connect with Shopify" login.
    after `/stores/` in the path (for example `abc123xyz`). Keep the downloaded file safe; the token is
    shown only once.
 
-### 4.4 Get your Shopify access token
+### 4.4 Get your Shopify credentials
 
-The tool needs an **Admin API access token**, which starts with `shpat_`, plus your store address
-(`your-store.myshopify.com`).
+Shopify no longer lets you create new "custom apps" inside the store admin. New apps are made in the
+**Shopify Dev Dashboard**, which gives you a **Client ID** and **Client secret**. The tool accepts either
+of these:
 
-1. In Shopify admin go to **Settings → Apps and sales channels → Develop apps** and create an app. You
-   may need to click "Allow custom app development" first.
-2. Under **Configuration → Admin API scopes** enable:
+**A. Client ID + Client secret (new apps, the default in the tool)**
+1. Open the Dev Dashboard (<https://dev.shopify.com>), signed in with the account that owns the store,
+   and click **Create app**.
+2. Under **Versions**, add these Admin API scopes, then release the version:
    `write_products`, `read_products`, `write_customers`, `read_customers`, `write_orders`, `read_orders`,
    `read_inventory`.
-3. Click **Install app**, then reveal and copy the **Admin API access token** (`shpat_...`).
+3. Click **Install app** and install it on your store.
+4. On the app's **Settings** page, copy the **Client ID** and **Client secret**.
+5. In the tool, choose **"Client ID and Client secret"** and paste both. The tool trades them for a
+   short-lived access token and renews it automatically. This only works for an app that belongs to the
+   same organization as the store.
 
-Do **not** paste the *API secret key* (`shpss_...`). The tool will reject it. If your Shopify admin does
-not offer "Develop apps" (Shopify has been moving app creation to its Dev Dashboard), create the app there
-with the same scopes and use the tool's **Connect with Shopify** option: put the app's client ID and secret
-in a `.env` file (see `.env.example`) and set the app's redirect URL to
-`http://localhost:8000/api/shopify/callback`.
+**B. Admin API access token (older custom apps)**
+If you already have a custom app from the store admin (*Settings → Apps and sales channels → Develop
+apps*), choose **"Admin API access token"** and paste its token, which starts with `shpat_`. Don't paste
+the API secret key (`shpss_...`) here; use option A for client secrets.
+
+You also need your store address (`your-store.myshopify.com`).
 
 **Tip:** do a first run into a Shopify **development or test store** before using your live store.
 
@@ -141,7 +148,8 @@ in a `.env` file (see `.env.example`) and set the app's redirect URL to
 1. Open <http://localhost:8000> → **Create first project** (or **New project**) → enter a name.
 2. **BigCommerce step:** paste the store hash, Client ID and access token, then **Test Connection**.
    It must show as connected.
-3. **Shopify step:** paste the store address and `shpat_` token, then **Test Connection**.
+3. **Shopify step:** paste the store address and your Client ID + secret (or `shpat_` token), then
+   **Test Token**.
 4. **Modules step:** choose what to move (brands, categories, products, customers, orders).
 5. **Confirm**, then open the project:
    - **Start migration** moves everything you selected, **or**
@@ -201,7 +209,8 @@ start_platform.bat           One-click setup and start on Windows
 python -m pytest tests -q
 ```
 
-The tests drive the real API and migration engine against **fake** BigCommerce and Shopify stores. They
+The tests drive the real API and migration engine against **fake** BigCommerce and Shopify stores, and the
+real Shopify client against a mocked network (client ID/secret exchange, rate-limit retry, safe order fields). They
 cover a full migration, re-running without duplicates, selected products bringing their collections,
 selected orders bringing their customer, reusing an existing Shopify customer, failed records being
 reported and retried, refusing to start without tested connections, a bad Shopify token, and an
@@ -228,7 +237,8 @@ interrupted job not blocking the project.
 | Page says "the web app has not been built yet" | Run `start_platform.bat`, or `npm install --prefix frontend` then `npm run build --prefix frontend`. |
 | Port 8000 already in use | Close the other program, or start with `--port 8001` and open `http://localhost:8001`. |
 | BigCommerce test fails | Check the store hash (only the part after `/stores/`), Client ID and token, and that the API account has the read scopes. |
-| Shopify "HTTP 401" | Wrong token, or you pasted the `shpss_` secret. Use the `shpat_` Admin API access token. |
+| Shopify "rejected the Client ID / Client secret" | Copy both again from the app's Settings page; make sure the app is installed on this store and belongs to the same organization. |
+| Shopify "HTTP 401" | Wrong `shpat_` token, or you pasted the `shpss_` secret into the token option (use option A instead). |
 | Shopify "HTTP 403" | The app is missing a scope from 4.4. Add it and reinstall the app, then use the new token. |
 | "A migration is already in progress" | Wait for it, or press Cancel on the progress page. |
 | Some records failed | Read the reason in the log, fix it, and run again. Only the failed ones are retried. |

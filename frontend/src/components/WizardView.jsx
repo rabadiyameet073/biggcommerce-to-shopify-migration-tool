@@ -10,7 +10,7 @@ import {
   IconLink,
 } from './Icons';
 import { ModuleScopeGrid } from './ModuleScopeGrid';
-import { SecretField, ShopifyTokenGuide, StatusBadge } from './SharedUI';
+import { SecretField, ShopifyCredentialInput, ShopifyTokenGuide, StatusBadge } from './SharedUI';
 import { formatShopifyDomain } from '../utils/formatters';
 
 const STEPS = [
@@ -350,21 +350,11 @@ export default function WizardView({
                 </span>
               </div>
 
-              <SecretField
-                id="wiz-sf-token"
-                label="Admin access token"
-                required
+              <ShopifyCredentialInput
+                idPrefix="wiz-sf"
                 value={wizardData.sf_access_token}
                 onChange={e => setWizardData(p => ({ ...p, sf_access_token: e.target.value }))}
-                placeholder="shpat_..."
-                hint={
-                  <>
-                    Must start with <code>shpat_</code> (Admin API access token)
-                  </>
-                }
-                hintId="wiz-sf-token-hint"
                 error={wizardValidation.sf_error}
-                errorId="wiz-sf-token-err"
               />
 
               <ShopifyTokenGuide />

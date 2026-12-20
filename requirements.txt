@@ -7,3 +7,4 @@ python-dotenv==1.2.4
 
 # only needed to run the tests (python -m pytest)
 pytest==9.2.0
+pytest-asyncio==1.5.0

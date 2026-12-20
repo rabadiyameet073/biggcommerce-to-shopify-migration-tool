@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import time
 import urllib.parse
 from email.utils import parsedate_to_datetime
 
@@ -13,6 +14,39 @@ logger = logging.getLogger(__name__)
 # Shopify retires REST API versions after about a year; override with SHOPIFY_API_VERSION if needed.
 SHOPIFY_API_VERSION = os.environ.get("SHOPIFY_API_VERSION", "2025-10")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+# Dev Dashboard apps give a client ID + secret instead of a permanent token. The UI sends them as
+# "cc:<client id>:<client secret>"; we trade them for an access token (valid about 24 hours)
+# with Shopify's client credentials grant and renew it before it expires.
+CLIENT_CREDENTIALS_PREFIX = "cc:"
+_token_cache: Dict[tuple, tuple] = {}  # (shop, client_id) -> (token, expires_at)
+
+
+async def exchange_client_credentials(shop: str, client_id: str, client_secret: str) -> tuple:
+    """Return (access_token, expires_at) for a Dev Dashboard app installed on `shop`."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            res = await client.post(
+                f"https://{shop}/admin/oauth/access_token",
+                data={"grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret},
+                headers={"Accept": "application/json"},
+            )
+    except httpx.RequestError as e:
+        raise ValueError(f"Network error trying to reach Shopify: {e.__class__.__name__}. Check the store name and your internet.")
+    if res.status_code == 200:
+        try:
+            body = res.json()
+        except ValueError:
+            body = {}
+        if body.get("access_token"):
+            return body["access_token"], time.time() + float(body.get("expires_in", 86399)) - 300
+    if res.status_code == 404:
+        raise ValueError(f"Shopify store '{shop}' was not found. Check the store name.")
+    raise ValueError(
+        f"Shopify rejected the Client ID / Client secret ({_error_text(res)}). Check that you copied both from the app's "
+        "Settings page, that the app is installed on this store, and that the app belongs to the same organization as the store."
+    )
 
 
 def _error_text(res: httpx.Response) -> str:
@@ -50,7 +84,12 @@ def clean_shopify_store_name(store_name: str) -> str:
 class ShopifyService:
     def __init__(self, store_name: str, access_token: str):
         self.store_name = clean_shopify_store_name(store_name)
-        self.access_token = access_token.strip()
+        self.access_token = (access_token or "").strip()
+        self.client_id = self.client_secret = ""
+        if self.access_token.startswith(CLIENT_CREDENTIALS_PREFIX):
+            client_id, _, client_secret = self.access_token[len(CLIENT_CREDENTIALS_PREFIX):].partition(":")
+            self.client_id, self.client_secret = client_id.strip(), client_secret.strip()
+            self.access_token = ""
         self.base_url = f"https://{self.store_name}/admin/api/{SHOPIFY_API_VERSION}"
         self.headers = {
             "X-Shopify-Access-Token": self.access_token,
@@ -59,8 +98,25 @@ class ShopifyService:
         # Reason for the most recent failed call, shown in the migration log.
         self.last_error: Optional[str] = None
 
+    def uses_client_credentials(self) -> bool:
+        return bool(self.client_id or self.client_secret)
+
+    async def _ensure_token(self, force_new: bool = False):
+        if not self.uses_client_credentials():
+            return
+        if not (self.client_id and self.client_secret):
+            raise ValueError("Enter both the Shopify Client ID and the Client secret.")
+        key = (self.store_name, self.client_id)
+        cached = _token_cache.get(key)
+        if force_new or not cached or cached[1] <= time.time():
+            cached = await exchange_client_credentials(self.store_name, self.client_id, self.client_secret)
+            _token_cache[key] = cached
+        self.access_token = cached[0]
+        self.headers["X-Shopify-Access-Token"] = self.access_token
+
     async def _request(self, method: str, path: str, json: Optional[dict] = None, timeout: float = 25.0) -> httpx.Response:
         """Send a request; wait and retry when Shopify rate-limits (429) or has a temporary error (5xx)."""
+        await self._ensure_token()
         url = f"{self.base_url}/{path}"
         res = None
         for attempt in range(6):
@@ -72,6 +128,9 @@ class ShopifyService:
                 if method != "GET" or attempt == 5:
                     raise
                 await asyncio.sleep(2 * (attempt + 1))
+                continue
+            if res.status_code == 401 and self.uses_client_credentials() and attempt == 0:
+                await self._ensure_token(force_new=True)
                 continue
             if res.status_code == 429 or res.status_code >= 500:
                 try:
@@ -96,6 +155,8 @@ class ShopifyService:
 
     def is_client_secret(self) -> bool:
         """Check if the token is actually a client secret (shpss_) instead of an access token (shpat_)."""
+        if self.uses_client_credentials():
+            return False
         return self.access_token.startswith("shpss_") or self.access_token.startswith("shpsb_")
 
     def validate_credentials(self):
