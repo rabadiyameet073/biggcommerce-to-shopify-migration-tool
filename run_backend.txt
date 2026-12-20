@@ -1,1 +1,7 @@
-.venv\Scripts\python.exe -m uvicorn backend.main:app --reload --port 8000
+Daily use: double-click start_platform.bat (or run it in a terminal) and open http://localhost:8000
+
+Developing the backend with auto-reload:
+  .venv\Scripts\python.exe -m uvicorn backend.main:app --reload --port 8000
+Developing the frontend with hot reload (second terminal):
+  npm run dev --prefix frontend   then open http://localhost:5173
+
