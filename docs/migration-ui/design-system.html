@@ -1,0 +1,1618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Migration Engine — Design System &amp; Preview</title>
+<!--
+  Standalone design handoff for the BigCommerce → Shopify Migration Engine.
+  Preview only: no network requests, no credentials, no external assets, no real submit actions.
+  All store names, counts and log lines below are SYNTHETIC.
+  This file is deliberately disconnected from frontend/src.
+-->
+<style>
+/* ════════════════════════════════════════════════════════════════
+   1. TOKENS  (copy this block into tokens.css when Prompt 2 starts)
+   ════════════════════════════════════════════════════════════════ */
+:root {
+  /* Surfaces */
+  --color-canvas:            #F7F8F8;
+  --color-surface:           #FFFFFF;
+  --color-surface-sunken:    #F1F3F4;
+  --color-surface-hover:     #F4F6F7;
+  --color-surface-selected:  #EAF0F6;
+  --color-overlay:           rgba(23, 33, 43, 0.48);
+
+  /* Text */
+  --color-text:              #17212B;   /* ink */
+  --color-text-secondary:    #52606D;
+  --color-text-tertiary:     #5E6A77;   /* lowest allowed for body-size text; ≥4.5:1 on canvas & sunken */
+  --color-text-inverse:      #FFFFFF;
+  --color-text-disabled:     #8A949E;   /* only on disabled controls (exempt from 1.4.3) */
+
+  /* Borders */
+  --color-border-subtle:     #E4E7EA;   /* separators, card edges */
+  --color-border:            #D5DADF;
+  --color-border-control:    #848E99;   /* input/checkbox boundary, ≥3:1 on surface */
+  --color-border-strong:     #52606D;
+
+  /* Action (single deep navy) */
+  --color-action:            #173B57;
+  --color-action-hover:      #10304A;
+  --color-action-active:     #0B2438;
+  --color-action-subtle:     #EAF0F6;
+  --color-action-text:       #173B57;   /* navy used as link/text */
+  --color-focus:             #1F5FBF;
+
+  /* Status pairs: text-on-bg, bg, border, icon */
+  --color-success-text:      #1D6B45;
+  --color-success-bg:        #EAF5EE;
+  --color-success-border:    #A9D3B9;
+  --color-success-icon:      #23804F;
+
+  --color-warning-text:      #8A5300;
+  --color-warning-bg:        #FDF4E3;
+  --color-warning-border:    #EBC98A;
+  --color-warning-icon:      #A86500;
+
+  --color-error-text:        #B42318;
+  --color-error-bg:          #FDECEA;
+  --color-error-border:      #F1B5AE;
+  --color-error-icon:        #C4320A;
+
+  --color-running-text:      #173B57;
+  --color-running-bg:        #EAF0F6;
+  --color-running-border:    #B5C8DA;
+
+  --color-neutral-text:      #52606D;
+  --color-neutral-bg:        #F1F3F4;
+  --color-neutral-border:    #D5DADF;
+
+  /* Typography */
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace;
+
+  --text-page:      clamp(1.625rem, 1.45rem + 0.6vw, 1.875rem); /* 26 → 30px */
+  --text-page-lh:   1.2;
+  --text-section:   1.0625rem;  /* 17px */
+  --text-section-lh:1.35;
+  --text-body:      0.9375rem;  /* 15px */
+  --text-body-lh:   1.55;
+  --text-support:   0.8125rem;  /* 13px */
+  --text-support-lh:1.45;
+  --text-label:     0.875rem;   /* 14px, form labels & buttons */
+  --text-mono:      0.8125rem;  /* 13px */
+  --text-metric:    1.5rem;     /* 24px, headline counts */
+
+  --weight-regular: 400;
+  --weight-medium:  500;
+  --weight-semibold:600;
+
+  /* Spacing: 4px scale */
+  --space-1: 4px;  --space-2: 8px;  --space-3: 12px; --space-4: 16px;
+  --space-5: 20px; --space-6: 24px; --space-8: 32px; --space-10: 40px;
+  --space-12: 48px; --space-16: 64px;
+
+  /* Radii */
+  --radius-sm: 6px;   /* badges, checkboxes, small chips */
+  --radius-md: 8px;   /* controls */
+  --radius-lg: 10px;  /* cards, panels */
+
+  /* Sizes */
+  --control-h:     44px;   /* default buttons + inputs (touch-safe) */
+  --control-h-sm:  36px;   /* dense tables only; hit area padded to 44 */
+  --icon-sm: 16px; --icon-md: 20px;
+  --content-max: 1120px;
+  --form-max: 640px;
+
+  /* Elevation (only for real layering) */
+  --shadow-raised:  0 1px 2px rgba(23,33,43,.06), 0 1px 1px rgba(23,33,43,.04);
+  --shadow-overlay: 0 8px 24px rgba(23,33,43,.14), 0 2px 6px rgba(23,33,43,.08);
+
+  /* Focus */
+  --focus-ring: 0 0 0 2px var(--color-surface), 0 0 0 4px var(--color-focus);
+
+  /* Motion */
+  --dur-instant: 80ms;
+  --dur-fast:    140ms;
+  --dur-base:    220ms;
+  --dur-slow:    360ms;
+  --ease-standard: cubic-bezier(.2, 0, 0, 1);
+  --ease-exit:     cubic-bezier(.4, 0, 1, 1);
+}
+
+/* ════════════════════════════════════════════════════════════════
+   2. BASE
+   ════════════════════════════════════════════════════════════════ */
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; scroll-padding-top: 72px; }
+body {
+  margin: 0; background: var(--color-canvas); color: var(--color-text);
+  font: var(--weight-regular) var(--text-body)/var(--text-body-lh) var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+h1,h2,h3,h4 { margin: 0; color: var(--color-text); }
+p { margin: 0; }
+code, .mono { font-family: var(--font-mono); font-size: var(--text-mono); }
+.num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
+a { color: var(--color-action-text); text-underline-offset: 3px; }
+a:hover { color: var(--color-action-hover); }
+:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
+.sr-only { position:absolute!important; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+.skip-link { position:absolute; left:var(--space-4); top:-60px; background:var(--color-action); color:#fff; padding:var(--space-2) var(--space-4); border-radius:var(--radius-md); z-index:100; transition: top var(--dur-fast) var(--ease-standard); }
+.skip-link:focus { top: var(--space-3); }
+
+.icon { width: var(--icon-sm); height: var(--icon-sm); flex: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.icon-md { width: var(--icon-md); height: var(--icon-md); }
+
+/* ════════════════════════════════════════════════════════════════
+   3. DOC SHELL (handoff page chrome, not part of the product)
+   ════════════════════════════════════════════════════════════════ */
+.doc-top {
+  position: sticky; top: 0; z-index: 20; background: rgba(247,248,248,.94);
+  border-bottom: 1px solid var(--color-border-subtle);
+  backdrop-filter: saturate(1.2) blur(6px);
+}
+.doc-top-inner { max-width: var(--content-max); margin: 0 auto; padding: var(--space-3) var(--space-6); display:flex; gap: var(--space-4); align-items:center; justify-content:space-between; }
+.doc-mark { display:flex; align-items:center; gap: var(--space-2); font-weight: var(--weight-semibold); font-size: var(--text-label); }
+.doc-mark .tag { font-weight: var(--weight-medium); font-size: 12px; color: var(--color-text-secondary); border:1px solid var(--color-border); border-radius: var(--radius-sm); padding: 2px 6px; }
+.doc-nav { display:flex; gap: var(--space-1); overflow-x:auto; scrollbar-width: none; }
+.doc-nav a { font-size: var(--text-support); color: var(--color-text-secondary); text-decoration: none; padding: 6px 10px; border-radius: var(--radius-sm); white-space: nowrap; }
+.doc-nav a:hover { background: var(--color-surface-hover); color: var(--color-text); }
+.doc-main { max-width: var(--content-max); margin: 0 auto; padding: var(--space-10) var(--space-6) var(--space-16); }
+.doc-section { padding-top: var(--space-12); }
+.doc-section > header { margin-bottom: var(--space-6); max-width: 720px; }
+.eyebrow { font-size: 12px; font-weight: var(--weight-semibold); letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-tertiary); margin-bottom: var(--space-2); }
+.doc-h1 { font-size: var(--text-page); line-height: var(--text-page-lh); font-weight: var(--weight-semibold); letter-spacing: -.01em; }
+.doc-h2 { font-size: 22px; line-height: 1.25; font-weight: var(--weight-semibold); letter-spacing: -.005em; }
+.doc-h3 { font-size: var(--text-section); line-height: var(--text-section-lh); font-weight: var(--weight-semibold); margin-bottom: var(--space-3); }
+.lede { color: var(--color-text-secondary); margin-top: var(--space-3); max-width: 68ch; }
+.grid-2 { display:grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: var(--space-6); }
+.grid-3 { display:grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: var(--space-4); }
+.stack > * + * { margin-top: var(--space-4); }
+.doc-card { background: var(--color-surface); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-lg); padding: var(--space-6); }
+.doc-card.tight { padding: var(--space-4); }
+.muted { color: var(--color-text-secondary); }
+.small { font-size: var(--text-support); line-height: var(--text-support-lh); }
+ul.clean { margin: 0; padding-left: 1.1em; }
+ul.clean li + li { margin-top: 6px; }
+
+/* Doc tables */
+.doc-table-wrap { overflow-x: auto; border: 1px solid var(--color-border-subtle); border-radius: var(--radius-lg); background: var(--color-surface); }
+table.doc-table { width: 100%; border-collapse: collapse; font-size: var(--text-support); line-height: var(--text-support-lh); }
+.doc-table th { text-align: left; font-weight: var(--weight-semibold); color: var(--color-text-secondary); background: var(--color-surface-sunken); padding: 10px 12px; border-bottom: 1px solid var(--color-border-subtle); white-space: nowrap; }
+.doc-table td { padding: 10px 12px; border-bottom: 1px solid var(--color-border-subtle); vertical-align: top; }
+.doc-table tr:last-child td { border-bottom: 0; }
+.doc-table code { font-size: 12px; background: var(--color-surface-sunken); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+
+/* ════════════════════════════════════════════════════════════════
+   4. PRODUCT COMPONENTS
+   ════════════════════════════════════════════════════════════════ */
+
+/* Buttons */
+.btn {
+  --_bg: var(--color-action); --_fg: var(--color-text-inverse); --_bd: transparent;
+  display:inline-flex; align-items:center; justify-content:center; gap: var(--space-2);
+  min-height: var(--control-h); padding: 0 var(--space-4);
+  font: var(--weight-semibold) var(--text-label)/1 var(--font-sans);
+  color: var(--_fg); background: var(--_bg); border: 1px solid var(--_bd); border-radius: var(--radius-md);
+  cursor: pointer; white-space: nowrap; text-decoration: none; user-select: none;
+  transition: background-color var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast), transform var(--dur-instant);
+}
+.btn:hover { --_bg: var(--color-action-hover); }
+.btn:active { --_bg: var(--color-action-active); transform: translateY(1px); }
+.btn:focus-visible { box-shadow: var(--focus-ring); border-radius: var(--radius-md); }
+.btn[disabled], .btn[aria-disabled="true"] { --_bg: var(--color-surface-sunken); --_fg: var(--color-text-disabled); --_bd: var(--color-border); cursor: not-allowed; transform: none; }
+.btn-secondary { --_bg: var(--color-surface); --_fg: var(--color-text); --_bd: var(--color-border-control); }
+.btn-secondary:hover { --_bg: var(--color-surface-hover); }
+.btn-secondary:active { --_bg: var(--color-surface-sunken); }
+.btn-ghost { --_bg: transparent; --_fg: var(--color-action-text); --_bd: transparent; padding: 0 var(--space-3); }
+.btn-ghost:hover { --_bg: var(--color-action-subtle); }
+.btn-danger { --_bg: var(--color-surface); --_fg: var(--color-error-text); --_bd: var(--color-error-border); }
+.btn-danger:hover { --_bg: var(--color-error-bg); --_bd: var(--color-error-text); }
+.btn-sm { min-height: var(--control-h-sm); padding: 0 var(--space-3); font-size: var(--text-support); }
+.btn[aria-busy="true"] { cursor: progress; }
+.btn[aria-busy="true"] .spinner { display:inline-block; }
+.btn .spinner { display:none; }
+
+.spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .8s linear infinite; opacity: .9; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Forms */
+.field { display:flex; flex-direction:column; gap: 6px; min-width: 0; }
+.field label { font-size: var(--text-label); font-weight: var(--weight-medium); color: var(--color-text); }
+.field .hint { font-size: var(--text-support); color: var(--color-text-secondary); }
+.input {
+  min-height: var(--control-h); width: 100%; padding: 0 var(--space-3);
+  font: var(--weight-regular) var(--text-body)/1.4 var(--font-sans); color: var(--color-text);
+  background: var(--color-surface); border: 1px solid var(--color-border-control); border-radius: var(--radius-md);
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
+}
+.input.mono { font-family: var(--font-mono); font-size: 14px; }
+.input::placeholder { color: var(--color-text-tertiary); }
+.input:hover { border-color: var(--color-border-strong); }
+.input:focus-visible { border-color: var(--color-focus); box-shadow: 0 0 0 3px rgba(31,95,191,.22); border-radius: var(--radius-md); }
+.input[aria-invalid="true"] { border-color: var(--color-error-text); border-width: 2px; padding-left: calc(var(--space-3) - 1px); }
+.input[disabled] { background: var(--color-surface-sunken); color: var(--color-text-disabled); border-color: var(--color-border); }
+.field-error { display:flex; gap: 6px; align-items:flex-start; font-size: var(--text-support); font-weight: var(--weight-medium); color: var(--color-error-text); overflow-wrap: anywhere; }
+.field-error .icon { margin-top: 2px; }
+.input-wrap { position: relative; display:flex; }
+.input-wrap .input { padding-right: 84px; }
+.reveal { position:absolute; right: 4px; top: 50%; transform: translateY(-50%); min-height: 36px; }
+.suffix-wrap { display:flex; align-items:stretch; }
+.suffix-wrap .input { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.suffix { display:flex; align-items:center; padding: 0 var(--space-3); background: var(--color-surface-sunken); border: 1px solid var(--color-border-control); border-left: 0; border-radius: 0 var(--radius-md) var(--radius-md) 0; font-family: var(--font-mono); font-size: 13px; color: var(--color-text-secondary); white-space: nowrap; }
+
+/* Badges (status) — text always present, colour is secondary */
+.badge { display:inline-flex; align-items:center; gap: 6px; height: 24px; padding: 0 8px; border-radius: var(--radius-sm); font-size: 12px; font-weight: var(--weight-semibold); line-height: 1; border: 1px solid; white-space: nowrap; }
+.badge .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.badge.success { color: var(--color-success-text); background: var(--color-success-bg); border-color: var(--color-success-border); }
+.badge.warning { color: var(--color-warning-text); background: var(--color-warning-bg); border-color: var(--color-warning-border); }
+.badge.error   { color: var(--color-error-text);   background: var(--color-error-bg);   border-color: var(--color-error-border); }
+.badge.running { color: var(--color-running-text); background: var(--color-running-bg); border-color: var(--color-running-border); }
+.badge.neutral { color: var(--color-neutral-text); background: var(--color-neutral-bg); border-color: var(--color-neutral-border); }
+.badge.running .dot { animation: breathe 1.6s var(--ease-standard) infinite; }
+@keyframes breathe { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+
+/* Notices */
+.notice { display:grid; grid-template-columns: 20px 1fr; gap: var(--space-3); padding: var(--space-4); border-radius: var(--radius-lg); border: 1px solid; border-left-width: 4px; background: var(--color-surface); }
+.notice .icon { width: 20px; height: 20px; margin-top: 1px; }
+.notice h3, .notice .notice-title { font-size: var(--text-label); font-weight: var(--weight-semibold); line-height: 1.4; }
+.notice p, .notice li { font-size: var(--text-support); line-height: var(--text-support-lh); color: var(--color-text); }
+.notice .notice-body > * + * { margin-top: 6px; }
+.notice .notice-actions { display:flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
+.notice.error   { border-color: var(--color-error-border);   border-left-color: var(--color-error-text);   background: var(--color-error-bg); }
+.notice.error .icon { color: var(--color-error-icon); }
+.notice.warning { border-color: var(--color-warning-border); border-left-color: var(--color-warning-icon); background: var(--color-warning-bg); }
+.notice.warning .icon { color: var(--color-warning-icon); }
+.notice.success { border-color: var(--color-success-border); border-left-color: var(--color-success-icon); background: var(--color-success-bg); }
+.notice.success .icon { color: var(--color-success-icon); }
+.notice.info    { border-color: var(--color-running-border); border-left-color: var(--color-action); background: var(--color-running-bg); }
+.notice.info .icon { color: var(--color-action); }
+.notice ul { margin: 4px 0 0; padding-left: 1.1em; }
+.notice a { font-weight: var(--weight-semibold); }
+.long-text { overflow-wrap: anywhere; word-break: break-word; }
+
+/* Product shell */
+.app-frame { background: var(--color-canvas); border: 1px solid var(--color-border); border-radius: var(--radius-lg); overflow: hidden; }
+.app-bar { display:flex; align-items:center; justify-content:space-between; gap: var(--space-4); padding: 0 var(--space-6); min-height: 56px; background: var(--color-surface); border-bottom: 1px solid var(--color-border-subtle); }
+.app-bar .crumbs { display:flex; align-items:center; gap: var(--space-2); font-size: var(--text-support); color: var(--color-text-secondary); min-width: 0; }
+.app-bar .crumbs strong { color: var(--color-text); font-weight: var(--weight-semibold); overflow:hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-bar .product { font-weight: var(--weight-semibold); font-size: var(--text-label); color: var(--color-text); white-space: nowrap; }
+.app-tabs { display:flex; gap: var(--space-1); padding: 0 var(--space-6); background: var(--color-surface); border-bottom: 1px solid var(--color-border-subtle); overflow-x: auto; }
+.app-tabs a { display:inline-flex; align-items:center; min-height: 44px; padding: 0 var(--space-3); font-size: var(--text-label); color: var(--color-text-secondary); text-decoration:none; border-bottom: 2px solid transparent; white-space: nowrap; }
+.app-tabs a[aria-current="page"] { color: var(--color-text); border-bottom-color: var(--color-action); font-weight: var(--weight-semibold); }
+.app-tabs a:hover { color: var(--color-text); }
+.app-body { padding: var(--space-6); display:flex; flex-direction:column; gap: var(--space-6); }
+.page-head { display:flex; flex-wrap: wrap; align-items:flex-end; justify-content:space-between; gap: var(--space-4); }
+.page-head h2 { font-size: var(--text-page); line-height: var(--text-page-lh); font-weight: var(--weight-semibold); letter-spacing: -.01em; }
+.page-head .sub { color: var(--color-text-secondary); font-size: var(--text-support); margin-top: 4px; }
+.panel { background: var(--color-surface); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-lg); }
+.panel-head { display:flex; align-items:center; justify-content:space-between; gap: var(--space-3); padding: var(--space-4) var(--space-5); border-bottom: 1px solid var(--color-border-subtle); flex-wrap: wrap; }
+.panel-head h3 { font-size: var(--text-section); line-height: var(--text-section-lh); font-weight: var(--weight-semibold); }
+.panel-body { padding: var(--space-5); }
+.panel-foot { display:flex; align-items:center; justify-content:space-between; gap: var(--space-3); flex-wrap: wrap; padding: var(--space-4) var(--space-5); border-top: 1px solid var(--color-border-subtle); background: var(--color-surface-sunken); border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
+
+/* Transfer summary — signature component */
+.transfer { display:grid; grid-template-columns: minmax(0,1fr) 72px minmax(0,1fr); align-items: stretch; gap: 0; }
+.store { display:flex; flex-direction:column; gap: 6px; padding: var(--space-4) var(--space-5); background: var(--color-surface); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-lg); min-width: 0; position: relative; }
+.store .role { font-size: 12px; font-weight: var(--weight-semibold); letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-tertiary); }
+.store .platform { display:flex; align-items:center; gap: var(--space-2); font-size: var(--text-section); font-weight: var(--weight-semibold); }
+.store .ident { font-family: var(--font-mono); font-size: 13px; color: var(--color-text-secondary); overflow-wrap: anywhere; }
+.store .state { margin-top: 4px; }
+.store.is-error { border-color: var(--color-error-border); box-shadow: inset 3px 0 0 var(--color-error-text); }
+.platform-mark { width: 24px; height: 24px; border-radius: 6px; display:grid; place-items:center; font-size: 11px; font-weight: 700; color: #fff; flex: none; letter-spacing: -.02em; }
+.platform-mark.bc { background: #34313F; }  /* neutral marks, not brand logos */
+.platform-mark.sf { background: #2E5E3E; }
+.direction { display:flex; align-items:center; justify-content:center; color: var(--color-text-tertiary); }
+.direction svg { width: 56px; height: 24px; overflow: visible; }
+.direction .flow { stroke-dasharray: 4 5; }
+.is-running .direction { color: var(--color-action); }
+.is-running .direction .flow { animation: flow 1.1s linear infinite; }
+@keyframes flow { to { stroke-dashoffset: -18; } }
+
+/* Entity table */
+.table-wrap { overflow-x: auto; }
+table.entity { width: 100%; border-collapse: collapse; font-size: var(--text-label); }
+.entity th { text-align: left; font-size: 12px; font-weight: var(--weight-semibold); color: var(--color-text-secondary); padding: 10px var(--space-5); border-bottom: 1px solid var(--color-border-subtle); white-space: nowrap; background: var(--color-surface); }
+.entity td { padding: 12px var(--space-5); border-bottom: 1px solid var(--color-border-subtle); vertical-align: middle; }
+.entity tr:last-child td { border-bottom: 0; }
+.entity .r { text-align: right; }
+.entity .ename { font-weight: var(--weight-semibold); }
+.entity .dest { color: var(--color-text-secondary); font-size: var(--text-support); }
+.entity tr.is-current { background: var(--color-surface-selected); }
+.entity tr.is-current td:first-child { box-shadow: inset 3px 0 0 var(--color-action); }
+.entity tr.is-failed { background: var(--color-error-bg); }
+.entity tr.is-failed td:first-child { box-shadow: inset 3px 0 0 var(--color-error-text); }
+.mini-bar { width: 96px; height: 6px; background: var(--color-surface-sunken); border-radius: 3px; overflow: hidden; display:inline-block; vertical-align: middle; border: 1px solid var(--color-border-subtle); }
+.mini-bar > i { display:block; height: 100%; background: var(--color-action); width: 0; transition: width var(--dur-slow) var(--ease-standard); }
+.is-failed .mini-bar > i { background: var(--color-error-text); }
+.done .mini-bar > i { background: var(--color-success-icon); }
+
+/* Progress (whole job) */
+.progress-summary { display:grid; grid-template-columns: minmax(0,1fr) auto; gap: var(--space-2) var(--space-6); align-items: end; }
+.progress-summary .stage { font-size: var(--text-section); font-weight: var(--weight-semibold); }
+.progress-summary .count { font-size: var(--text-support); color: var(--color-text-secondary); }
+.progress-summary .count strong { color: var(--color-text); font-weight: var(--weight-semibold); }
+.progress-summary .pct { font-size: var(--text-metric); font-weight: var(--weight-semibold); line-height: 1; text-align: right; min-width: 4ch; }
+.bar { grid-column: 1 / -1; height: 8px; border-radius: 4px; background: var(--color-surface-sunken); border: 1px solid var(--color-border-subtle); overflow: hidden; position: relative; }
+.bar > i { position:absolute; inset: 0 auto 0 0; width: 0; background: var(--color-action); border-radius: 4px; transition: width var(--dur-slow) var(--ease-standard); }
+.bar.indeterminate > i { width: 32%; animation: indet 1.4s var(--ease-standard) infinite; }
+@keyframes indet { 0% { left: -32%; } 100% { left: 100%; } }
+.bar.failed > i { background: var(--color-error-text); }
+.bar.done > i { background: var(--color-success-icon); }
+
+/* Metrics strip (result counts) */
+.metrics { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-lg); background: var(--color-surface); }
+.metric { padding: var(--space-4) var(--space-5); border-left: 1px solid var(--color-border-subtle); }
+.metric:first-child { border-left: 0; }
+.metric .k { font-size: var(--text-support); color: var(--color-text-secondary); }
+.metric .v { font-size: var(--text-metric); font-weight: var(--weight-semibold); line-height: 1.2; margin-top: 4px; }
+.metric .v.na { font-size: var(--text-body); color: var(--color-text-tertiary); font-weight: var(--weight-medium); }
+
+/* Log viewer */
+.log { border-top: 1px solid var(--color-border-subtle); }
+.log-body { max-height: 280px; overflow-y: auto; padding: var(--space-3) 0; background: #FBFBFC; font-family: var(--font-mono); font-size: var(--text-mono); line-height: 1.6; border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
+.log-line { display:grid; grid-template-columns: 76px 64px minmax(0,1fr); gap: var(--space-3); padding: 2px var(--space-5); }
+.log-line .ts { color: var(--color-text-tertiary); }
+.log-line .lvl { font-weight: 600; }
+.log-line .msg { color: var(--color-text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-line.INFO .lvl { color: var(--color-text-secondary); }
+.log-line.WARNING { background: var(--color-warning-bg); }
+.log-line.WARNING .lvl { color: var(--color-warning-text); }
+.log-line.ERROR { background: var(--color-error-bg); box-shadow: inset 3px 0 0 var(--color-error-text); }
+.log-line.ERROR .lvl { color: var(--color-error-text); }
+.log-line.enter { animation: lineIn var(--dur-base) var(--ease-standard); }
+@keyframes lineIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+/* Checklist (overview next steps) */
+.checklist { list-style: none; margin: 0; padding: 0; }
+.checklist li { display:grid; grid-template-columns: 24px minmax(0,1fr) auto; gap: var(--space-3); align-items:center; padding: var(--space-3) var(--space-5); border-top: 1px solid var(--color-border-subtle); }
+.checklist li:first-child { border-top: 0; }
+.checklist .t { font-weight: var(--weight-medium); }
+.checklist .d { font-size: var(--text-support); color: var(--color-text-secondary); }
+.check-ic { width: 20px; height: 20px; border-radius: 50%; display:grid; place-items:center; border: 1.5px solid var(--color-border-control); color: transparent; }
+.check-ic.ok { background: var(--color-success-icon); border-color: var(--color-success-icon); color: #fff; }
+.check-ic.ok .icon { width: 12px; height: 12px; stroke-width: 2.5; }
+.check-ic.todo { border-color: var(--color-warning-icon); }
+.check-ic.lock { border-style: dashed; }
+
+/* Form layout */
+.conn-grid { display:grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: var(--space-6); }
+.form-stack { display:flex; flex-direction:column; gap: var(--space-4); }
+.conn-head { display:flex; align-items:center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
+.conn-head .who { display:flex; align-items:center; gap: var(--space-3); }
+.conn-head .who .role { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-tertiary); display:block; }
+.conn-head .who strong { font-size: var(--text-section); }
+.btn-row { display:flex; gap: var(--space-2); flex-wrap: wrap; }
+details.disclosure { border-top: 1px solid var(--color-border-subtle); padding-top: var(--space-3); }
+details.disclosure summary { cursor: pointer; font-size: var(--text-label); font-weight: var(--weight-semibold); color: var(--color-action-text); list-style: none; display:flex; align-items:center; gap: var(--space-2); min-height: 32px; }
+details.disclosure summary::-webkit-details-marker { display:none; }
+details.disclosure summary .chev { transition: transform var(--dur-fast) var(--ease-standard); }
+details.disclosure[open] summary .chev { transform: rotate(90deg); }
+details.disclosure ol { margin: var(--space-2) 0 0; padding-left: 1.2em; font-size: var(--text-support); color: var(--color-text-secondary); }
+details.disclosure ol li + li { margin-top: 4px; }
+
+/* Toast */
+.toast-host { position: fixed; right: var(--space-4); bottom: var(--space-4); display:flex; flex-direction:column; gap: var(--space-2); z-index: 50; max-width: min(380px, calc(100vw - 32px)); }
+.toast { display:grid; grid-template-columns: 16px 1fr auto; gap: var(--space-3); align-items: start; padding: var(--space-3) var(--space-4); background: var(--color-text); color: #fff; border-radius: var(--radius-md); box-shadow: var(--shadow-overlay); font-size: var(--text-support); animation: toastIn var(--dur-base) var(--ease-standard); }
+.toast .icon { margin-top: 2px; }
+.toast button { background: none; border: 0; color: #C9D1D9; cursor: pointer; min-width: 28px; min-height: 28px; border-radius: 4px; }
+.toast.leaving { animation: toastOut var(--dur-fast) var(--ease-exit) forwards; }
+@keyframes toastIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes toastOut { to { opacity: 0; transform: translateY(4px); } }
+
+/* Skeleton (loading) */
+.skel { display:block; height: 12px; border-radius: 4px; background: linear-gradient(90deg, var(--color-surface-sunken) 0%, #E9ECEE 50%, var(--color-surface-sunken) 100%); background-size: 200% 100%; animation: skel 1.4s linear infinite; }
+@keyframes skel { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+/* State switcher (preview only) */
+.switcher { display:flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3); background: var(--color-surface); border: 1px dashed var(--color-border-control); border-radius: var(--radius-lg); align-items:center; }
+.switcher .lbl { font-size: 12px; font-weight: 600; color: var(--color-text-tertiary); text-transform: uppercase; letter-spacing: .04em; margin-right: var(--space-2); }
+.switcher button { min-height: 36px; padding: 0 12px; border-radius: var(--radius-sm); border: 1px solid var(--color-border); background: var(--color-surface); color: var(--color-text-secondary); font: 500 13px/1 var(--font-sans); cursor: pointer; transition: background-color var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast); }
+.switcher button:hover { color: var(--color-text); background: var(--color-surface-hover); }
+.switcher button[aria-pressed="true"] { background: var(--color-text); color: #fff; border-color: var(--color-text); }
+.switcher .spacer { flex: 1; }
+.switcher label.toggle { display:flex; align-items:center; gap: 6px; font-size: 13px; color: var(--color-text-secondary); cursor: pointer; }
+.synthetic { font-size: 12px; color: var(--color-warning-text); background: var(--color-warning-bg); border: 1px solid var(--color-warning-border); border-radius: var(--radius-sm); padding: 2px 8px; font-weight: 600; }
+.view { display:none; }
+.view.active { display:flex; flex-direction:column; gap: var(--space-6); animation: viewIn var(--dur-base) var(--ease-standard); }
+@keyframes viewIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* Swatches */
+.swatches { display:grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-3); }
+.swatch { border: 1px solid var(--color-border-subtle); border-radius: var(--radius-lg); overflow: hidden; background: var(--color-surface); }
+.swatch .chip { height: 56px; border-bottom: 1px solid var(--color-border-subtle); display:flex; align-items:center; padding: 0 var(--space-3); font-weight: 600; font-size: 13px; }
+.swatch .meta { padding: var(--space-2) var(--space-3); font-size: 12px; line-height: 1.5; }
+.swatch .meta code { font-size: 11px; }
+.pass { color: var(--color-success-text); font-weight: 600; }
+.fail { color: var(--color-error-text); font-weight: 600; }
+
+/* Type specimen */
+.type-row { display:grid; grid-template-columns: 180px minmax(0,1fr); gap: var(--space-4); padding: var(--space-3) 0; border-top: 1px solid var(--color-border-subtle); align-items: baseline; }
+.type-row:first-child { border-top: 0; }
+.type-row .spec { font-size: 12px; color: var(--color-text-tertiary); font-family: var(--font-mono); }
+
+/* Spacing scale */
+.space-row { display:flex; align-items:center; gap: var(--space-3); font-size: 12px; font-family: var(--font-mono); color: var(--color-text-secondary); }
+.space-row i { display:block; height: 12px; background: var(--color-action); border-radius: 2px; opacity: .85; }
+
+/* Icon grid */
+.icon-grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(132px,1fr)); gap: var(--space-2); }
+.icon-cell { display:flex; align-items:center; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-md); background: var(--color-surface); font-size: 12px; color: var(--color-text-secondary); }
+.icon-cell .icon { width: 20px; height: 20px; color: var(--color-text); }
+
+/* Option comparison */
+.option { position: relative; }
+.option.chosen { border-color: var(--color-action); box-shadow: inset 0 0 0 1px var(--color-action); }
+.mock { border: 1px solid var(--color-border-subtle); border-radius: var(--radius-md); background: var(--color-canvas); padding: var(--space-3); display:grid; gap: 6px; margin: var(--space-3) 0; }
+.mock .b { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 4px; height: 18px; }
+.mock .b.navy { background: var(--color-action-subtle); border-color: var(--color-running-border); }
+.mock .b.err { background: var(--color-error-bg); border-color: var(--color-error-border); }
+.mock .row { display:grid; gap: 6px; }
+.score { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: var(--space-3); }
+.score td { padding: 6px 0; border-top: 1px solid var(--color-border-subtle); }
+.score td:last-child { text-align: right; font-weight: 600; }
+
+/* Motion specimen */
+.motion-demo { display:flex; gap: var(--space-4); flex-wrap: wrap; align-items: center; }
+
+/* ════════════════════════════════════════════════════════════════
+   5. RESPONSIVE
+   Breakpoints: sm < 640 · md 640–1023 · lg ≥ 1024
+   ════════════════════════════════════════════════════════════════ */
+@media (max-width: 1023px) {
+  .grid-3 { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .metrics { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .metric:nth-child(3) { border-left: 0; }
+  .metric:nth-child(n+3) { border-top: 1px solid var(--color-border-subtle); }
+}
+@media (max-width: 767px) {
+  .grid-2, .conn-grid { grid-template-columns: 1fr; }
+  .doc-top-inner { flex-direction: column; align-items: stretch; gap: var(--space-2); padding: var(--space-2) var(--space-4); }
+  .doc-main { padding: var(--space-6) var(--space-4) var(--space-12); }
+  .app-body { padding: var(--space-4); }
+  .app-bar, .app-tabs { padding-left: var(--space-4); padding-right: var(--space-4); }
+  .panel-head, .panel-body, .panel-foot { padding-left: var(--space-4); padding-right: var(--space-4); }
+  .entity th, .entity td { padding-left: var(--space-4); padding-right: var(--space-4); }
+  /* Transfer summary stacks; direction stays explicit */
+  .transfer { grid-template-columns: 1fr; }
+  .direction { height: 40px; }
+  .direction svg { transform: rotate(90deg); width: 36px; }
+  .type-row { grid-template-columns: 1fr; gap: 4px; }
+  .log-line { grid-template-columns: 64px minmax(0,1fr); }
+  .log-line .lvl { grid-column: 2; grid-row: 1; }
+  .log-line .msg { grid-column: 1 / -1; }
+  .panel-foot .btn, .page-head .btn { width: 100%; }
+}
+@media (max-width: 479px) {
+  .grid-3, .metrics { grid-template-columns: 1fr; }
+  .metric { border-left: 0 !important; border-top: 1px solid var(--color-border-subtle); }
+  .metric:first-child { border-top: 0; }
+  /* Entity table → stacked rows */
+  table.entity thead { position:absolute; width:1px; height:1px; overflow:hidden; clip: rect(0 0 0 0); }
+  table.entity, .entity tbody, .entity tr, .entity td { display:block; width: 100%; }
+  .entity tr { padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--color-border-subtle); }
+  .entity tr:last-child { border-bottom: 0; }
+  .entity td { border: 0; padding: 2px 0; text-align: left !important; display:flex; justify-content: space-between; gap: var(--space-3); }
+  .entity td::before { content: attr(data-label); color: var(--color-text-secondary); font-size: var(--text-support); font-weight: 500; }
+  .entity td:first-child::before { content: none; }
+  .entity tr.is-current td:first-child, .entity tr.is-failed td:first-child { box-shadow: none; }
+  .entity tr.is-current { box-shadow: inset 3px 0 0 var(--color-action); }
+  .entity tr.is-failed { box-shadow: inset 3px 0 0 var(--color-error-text); }
+}
+
+/* Reduced motion — system setting OR preview toggle */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
+  .bar.indeterminate > i { left: 0; width: 100%; opacity: .35; }
+}
+.rm *, .rm *::before, .rm *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
+.rm .bar.indeterminate > i { left: 0; width: 100%; opacity: .35; }
+
+@media (forced-colors: active) {
+  .badge, .notice, .btn, .input, .store, .bar { border: 1px solid CanvasText; }
+  .bar > i, .mini-bar > i { background: Highlight; forced-color-adjust: none; }
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<!-- ═══ SVG ICON SPRITE (local, 24-grid, 1.75 stroke, currentColor) ═══ -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5v14l11-7z"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5"/><path d="M12 16.2v.1"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 24 24"><path d="M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 16.6v.1"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.4 2.4 4.8-5"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.8v.1"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
+    <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5"/><path d="m11 18-6-6 6-6"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5"/><path d="M12 13v8"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-tag" viewBox="0 0 24 24"><path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7"/><path d="M18 14.5a6.5 6.5 0 0 1 3.5 5.5"/></symbol>
+    <symbol id="i-receipt" viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+    <symbol id="i-map" viewBox="0 0 24 24"><path d="M4 6h7M4 12h7M4 18h7"/><path d="M15 6h5M15 12h5M15 18h5"/><path d="m11 6 4 0M11 12h4M11 18h4" stroke-dasharray="1 2"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9"/><path d="m17 6 3 3"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8"/><path d="M10 12h4"/></symbol>
+    <symbol id="i-wifi-off" viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M5 12.5a10 10 0 0 1 4-2.3"/><path d="M19 12.5a10 10 0 0 0-3-2"/><path d="M12 20h.01"/></symbol>
+  </defs>
+</svg>
+
+<header class="doc-top">
+  <div class="doc-top-inner">
+    <div class="doc-mark">
+      <span>Migration Engine</span><span class="tag">Design system v1 · handoff</span>
+    </div>
+    <nav class="doc-nav" aria-label="Sections">
+      <a href="#preview">Preview</a>
+      <a href="#audit">Audit</a>
+      <a href="#research">Research</a>
+      <a href="#direction">Direction</a>
+      <a href="#tokens">Tokens</a>
+      <a href="#type">Type</a>
+      <a href="#icons">Icons</a>
+      <a href="#components">Components</a>
+      <a href="#motion">Motion</a>
+      <a href="#views">View map</a>
+      <a href="#a11y">Accessibility</a>
+      <a href="#protect">Protect</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="doc-main">
+
+  <!-- ═════════════════ INTRO ═════════════════ -->
+  <section aria-labelledby="h-intro">
+    <p class="eyebrow">BigCommerce → Shopify Migration Engine</p>
+    <h1 id="h-intro" class="doc-h1">Calm, factual interface for moving a real store</h1>
+    <p class="lede">One file: audit of the current React app, research notes, the chosen layout direction, semantic tokens, components with every state, a motion spec and an interactive preview built on synthetic data. Within five seconds a merchant should see <strong>which store is the source</strong>, <strong>which store receives data</strong>, <strong>what is happening now</strong> and <strong>the next safe action</strong>.</p>
+    <div class="grid-3" style="margin-top:var(--space-6)">
+      <div class="doc-card tight"><p class="eyebrow">Principle 1</p><p><strong>Direction is never implied.</strong> “Source” and “Destination” are written words, not only an arrow or colour.</p></div>
+      <div class="doc-card tight"><p class="eyebrow">Principle 2</p><p><strong>Report only what the API returns.</strong> No success inferred from a full bar; unavailable values say “Not reported”.</p></div>
+      <div class="doc-card tight"><p class="eyebrow">Principle 3</p><p><strong>One accent, three meanings.</strong> Navy acts. Green, amber and red appear only for real states.</p></div>
+    </div>
+  </section>
+
+  <!-- ═════════════════ PREVIEW ═════════════════ -->
+  <section id="preview" class="doc-section" aria-labelledby="h-preview">
+    <header>
+      <p class="eyebrow">Interactive preview</p>
+      <h2 id="h-preview" class="doc-h2">Workflow states</h2>
+      <p class="lede">The switcher is a preview-only control and is not part of the product. Buttons inside the frame are inert: they do not submit, navigate or call any API. Store identifiers and counts are synthetic.</p>
+    </header>
+
+    <div class="switcher" role="group" aria-label="Preview state (preview only)">
+      <span class="lbl">State</span>
+      <button type="button" data-view="connect" aria-pressed="true">Connect</button>
+      <button type="button" data-view="connect-error" aria-pressed="false">Connection failed</button>
+      <button type="button" data-view="ready" aria-pressed="false">Ready</button>
+      <button type="button" data-view="running" aria-pressed="false">Running</button>
+      <button type="button" data-view="counting" aria-pressed="false">Total unknown</button>
+      <button type="button" data-view="unreachable" aria-pressed="false">Status unavailable</button>
+      <button type="button" data-view="failed" aria-pressed="false">Failed</button>
+      <button type="button" data-view="complete" aria-pressed="false">Completed</button>
+      <span class="spacer"></span>
+      <label class="toggle"><input type="checkbox" id="rm-toggle"> Reduce motion</label>
+      <span class="synthetic">Synthetic data</span>
+    </div>
+
+    <div id="frame" class="app-frame" style="margin-top:var(--space-4)">
+      <div class="app-bar">
+        <div class="crumbs">
+          <span class="product">Migration Engine</span>
+          <svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+          <a href="#preview" onclick="return false">Projects</a>
+          <svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+          <strong>Spring catalogue move</strong>
+        </div>
+        <span id="bar-badge" class="badge neutral"><span class="dot"></span>Connecting</span>
+      </div>
+      <nav class="app-tabs" aria-label="Project">
+        <a href="#preview" onclick="return false" aria-current="page">Overview</a>
+        <a href="#preview" onclick="return false">Lifecycle</a>
+        <a href="#preview" onclick="return false">Mapping rules</a>
+        <a href="#preview" onclick="return false">Data browser</a>
+      </nav>
+
+      <div class="app-body">
+
+        <!-- Transfer summary (shared across views, updated by JS) -->
+        <div id="transfer" class="transfer" role="group" aria-label="Transfer direction: from BigCommerce source to Shopify destination">
+          <div class="store" id="store-src">
+            <span class="role">Source</span>
+            <span class="platform"><span class="platform-mark bc" aria-hidden="true">BC</span>BigCommerce</span>
+            <span class="ident">Store hash · <span id="src-id">abc123xyz</span></span>
+            <span class="state" id="src-state"><span class="badge neutral"><span class="dot"></span>Not tested</span></span>
+          </div>
+          <div class="direction" aria-hidden="true">
+            <svg viewBox="0 0 56 24"><path class="flow" d="M2 12h44" stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round"/><path d="m42 6 8 6-8 6" stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <div class="store" id="store-dst">
+            <span class="role">Destination</span>
+            <span class="platform"><span class="platform-mark sf" aria-hidden="true">S</span>Shopify</span>
+            <span class="ident" id="dst-id">example-store.myshopify.com</span>
+            <span class="state" id="dst-state"><span class="badge neutral"><span class="dot"></span>Not tested</span></span>
+          </div>
+        </div>
+
+        <!-- VIEW: connect -->
+        <div class="view active" data-for="connect connect-error">
+          <div id="error-summary" class="notice error" role="alert" tabindex="-1" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+            <div class="notice-body">
+              <h3 class="notice-title">Shopify connection failed</h3>
+              <ul><li><a href="#sf-token">Admin access token: Shopify rejected the token. Check that it starts with <code>shpat_</code> and the app is installed.</a></li></ul>
+              <p class="muted">BigCommerce is unaffected and stays connected.</p>
+            </div>
+          </div>
+
+          <div class="conn-grid">
+            <section class="panel" aria-labelledby="bc-h">
+              <div class="panel-head">
+                <div class="conn-head" style="width:100%">
+                  <div class="who"><span class="platform-mark bc" aria-hidden="true">BC</span><span><span class="role">Source</span><strong id="bc-h">BigCommerce</strong></span></div>
+                  <span id="bc-badge" class="badge neutral"><span class="dot"></span>Not tested</span>
+                </div>
+              </div>
+              <div class="panel-body form-stack">
+                <div class="field">
+                  <label for="bc-hash">Store hash</label>
+                  <input id="bc-hash" class="input mono" value="abc123xyz" autocomplete="off" spellcheck="false" aria-describedby="bc-hash-hint">
+                  <span id="bc-hash-hint" class="hint">Found in your API path: <code>/stores/&lt;hash&gt;/v3/</code></span>
+                </div>
+                <div class="field">
+                  <label for="bc-client">Client ID</label>
+                  <input id="bc-client" class="input mono" value="synthetic-client-id-0001" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="bc-token">Access token</label>
+                  <div class="input-wrap">
+                    <input id="bc-token" class="input mono" type="password" value="synthetic-token" autocomplete="off" spellcheck="false">
+                    <button type="button" class="btn btn-ghost btn-sm reveal" aria-pressed="false" aria-controls="bc-token" data-reveal>Show</button>
+                  </div>
+                </div>
+              </div>
+              <div class="panel-foot">
+                <span class="small muted">Saving resets status to “Not tested”.</span>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-secondary">Save</button>
+                  <button type="button" class="btn" data-busy-demo><span class="spinner" aria-hidden="true"></span><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span class="label">Save &amp; validate</span></button>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel" aria-labelledby="sf-h">
+              <div class="panel-head">
+                <div class="conn-head" style="width:100%">
+                  <div class="who"><span class="platform-mark sf" aria-hidden="true">S</span><span><span class="role">Destination</span><strong id="sf-h">Shopify</strong></span></div>
+                  <span id="sf-badge" class="badge neutral"><span class="dot"></span>Not tested</span>
+                </div>
+              </div>
+              <div class="panel-body form-stack">
+                <div class="field">
+                  <label for="sf-store">Store subdomain</label>
+                  <div class="suffix-wrap">
+                    <input id="sf-store" class="input mono" value="example-store" autocomplete="off" spellcheck="false" aria-describedby="sf-store-hint">
+                    <span class="suffix" aria-hidden="true">.myshopify.com</span>
+                  </div>
+                  <span id="sf-store-hint" class="hint">Full domain is also accepted; it is normalised on save.</span>
+                </div>
+                <div class="field">
+                  <label for="sf-token">Admin access token</label>
+                  <div class="input-wrap">
+                    <input id="sf-token" class="input mono" type="password" value="shpat_synthetic" autocomplete="off" spellcheck="false" aria-describedby="sf-token-hint sf-token-err">
+                    <button type="button" class="btn btn-ghost btn-sm reveal" aria-pressed="false" aria-controls="sf-token" data-reveal>Show</button>
+                  </div>
+                  <span id="sf-token-hint" class="hint">Starts with <code>shpat_</code></span>
+                  <span id="sf-token-err" class="field-error" hidden><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span>Shopify rejected this token (401). Check that the custom app is installed and the token was copied in full.</span></span>
+                </div>
+                <details class="disclosure">
+                  <summary><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-right"/></svg>How to create an Admin API token</summary>
+                  <ol>
+                    <li>Shopify admin → Settings → Apps and sales channels → Develop apps.</li>
+                    <li>Create an app, then Configure Admin API scopes: read and write for Products, Customers, Orders, Inventory.</li>
+                    <li>Install the app and copy the Admin API access token.</li>
+                  </ol>
+                </details>
+              </div>
+              <div class="panel-foot">
+                <button type="button" class="btn btn-ghost btn-sm"><svg class="icon" aria-hidden="true"><use href="#i-external"/></svg>Connect with OAuth instead</button>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-secondary">Save</button>
+                  <button type="button" class="btn" data-busy-demo><span class="spinner" aria-hidden="true"></span><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span class="label">Save &amp; validate</span></button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- VIEW: ready -->
+        <div class="view" data-for="ready">
+          <section class="panel" aria-labelledby="scope-h">
+            <div class="panel-head">
+              <h3 id="scope-h">Migration scope</h3>
+              <span class="small muted">Counts read from the source store</span>
+            </div>
+            <div class="table-wrap">
+              <table class="entity">
+                <caption class="sr-only">Entities that will move from BigCommerce to Shopify, in run order</caption>
+                <thead><tr><th scope="col">BigCommerce</th><th scope="col">Becomes in Shopify</th><th scope="col" class="r">Source records</th><th scope="col">Included</th></tr></thead>
+                <tbody>
+                  <tr><td data-label="Entity" class="ename">Brands</td><td data-label="Shopify" class="dest">Product vendor field</td><td data-label="Source" class="r num">42</td><td data-label="Included"><span class="badge success"><span class="dot"></span>Included</span></td></tr>
+                  <tr><td data-label="Entity" class="ename">Categories</td><td data-label="Shopify" class="dest">Custom collections</td><td data-label="Source" class="r num">118</td><td data-label="Included"><span class="badge success"><span class="dot"></span>Included</span></td></tr>
+                  <tr><td data-label="Entity" class="ename">Products</td><td data-label="Shopify" class="dest">Products with variants</td><td data-label="Source" class="r num">3,200</td><td data-label="Included"><span class="badge success"><span class="dot"></span>Included</span></td></tr>
+                  <tr><td data-label="Entity" class="ename">Customers</td><td data-label="Shopify" class="dest">Customers</td><td data-label="Source" class="r num">0</td><td data-label="Included"><span class="badge neutral"><span class="dot"></span>Nothing to move</span></td></tr>
+                  <tr><td data-label="Entity" class="ename">Orders</td><td data-label="Shopify" class="dest">Orders (historical)</td><td data-label="Source" class="r num">—</td><td data-label="Included"><span class="badge neutral"><span class="dot"></span>Not selected</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="panel-body" style="border-top:1px solid var(--color-border-subtle)">
+              <div class="notice warning">
+                <svg class="icon" aria-hidden="true"><use href="#i-warn"/></svg>
+                <div class="notice-body">
+                  <h3 class="notice-title">Orders require Customers</h3>
+                  <p>Orders is a hard dependency of Customers. You can run without it, but customer associations on orders may be omitted.</p>
+                </div>
+              </div>
+            </div>
+            <div class="panel-foot">
+              <span class="small"><span class="muted">Writes to</span> <strong class="mono">example-store.myshopify.com</strong></span>
+              <button type="button" class="btn"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>Start migration</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- VIEW: running / counting / unreachable / failed -->
+        <div class="view" data-for="running counting unreachable failed">
+          <div id="unreachable-notice" class="notice warning" role="status" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-wifi-off"/></svg>
+            <div class="notice-body">
+              <h3 class="notice-title">Status updates paused</h3>
+              <p>The last 5 status requests did not respond. The migration may still be running on the server. Last update at <span class="mono">14:02:11</span>. Retrying every second.</p>
+            </div>
+          </div>
+          <div id="failed-notice" class="notice error" role="alert" tabindex="-1" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+            <div class="notice-body">
+              <h3 class="notice-title">Migration failed during Products</h3>
+              <p>1,248 of 3,200 products were processed before the job stopped. Brands and Categories finished. Records already written to Shopify remain there.</p>
+              <p class="long-text mono small">ShopifyAPIError: 422 Unprocessable Entity — variants[0].sku_value_too_long_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789</p>
+              <div class="notice-actions"><a href="#log-panel">See log context</a><button type="button" class="btn btn-secondary btn-sm"><svg class="icon" aria-hidden="true"><use href="#i-arrow-left"/></svg>Back to project overview</button></div>
+            </div>
+          </div>
+
+          <section class="panel" aria-labelledby="job-h">
+            <div class="panel-head">
+              <h3 id="job-h">Migration job <span class="mono muted" style="font-weight:400">#27</span></h3>
+              <span id="job-badge" class="badge running"><span class="dot"></span>Running</span>
+            </div>
+            <div class="panel-body">
+              <div class="progress-summary">
+                <div>
+                  <div class="stage" id="stage-label">Migrating products</div>
+                  <div class="count" id="count-label" aria-live="off"><strong class="num" id="done-n">1,248</strong> of <strong class="num" id="total-n">3,360</strong> records processed across selected entities</div>
+                </div>
+                <div class="pct num" id="pct" aria-hidden="true">37%</div>
+                <div class="bar" id="job-bar" role="progressbar" aria-label="Overall progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="37"><i style="width:37%"></i></div>
+              </div>
+              <p class="sr-only" id="live-progress" aria-live="polite"></p>
+            </div>
+            <div class="table-wrap" style="border-top:1px solid var(--color-border-subtle)">
+              <table class="entity" id="entity-table">
+                <caption class="sr-only">Progress per entity, in run order</caption>
+                <thead><tr><th scope="col">Entity</th><th scope="col">Shopify destination</th><th scope="col" class="r">Processed</th><th scope="col" class="r">Total</th><th scope="col">Progress</th><th scope="col">Status</th></tr></thead>
+                <tbody id="entity-body"></tbody>
+              </table>
+            </div>
+            <div class="panel-foot">
+              <span class="small muted">Cancelling stops new writes. Records already in Shopify stay there.</span>
+              <button type="button" class="btn btn-danger" id="cancel-btn"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg>Cancel migration</button>
+            </div>
+          </section>
+
+          <section class="panel" id="log-panel" aria-labelledby="log-h">
+            <div class="panel-head">
+              <h3 id="log-h">Worker log</h3>
+              <span class="small muted">Latest 50 lines</span>
+            </div>
+            <div class="log">
+              <div class="log-body" id="log-body" role="log" aria-label="Migration worker log" tabindex="0"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- VIEW: complete -->
+        <div class="view" data-for="complete">
+          <div class="notice success" role="status">
+            <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
+            <div class="notice-body">
+              <h3 class="notice-title">Migration job completed</h3>
+              <p>The job reported “completed”. Review warnings and skipped records before cutover — completion does not mean every record was accepted.</p>
+            </div>
+          </div>
+          <div class="metrics" role="group" aria-label="Job totals">
+            <div class="metric"><div class="k">Records processed</div><div class="v num">3,360</div></div>
+            <div class="metric"><div class="k">Errors</div><div class="v num">0</div></div>
+            <div class="metric"><div class="k">Warnings</div><div class="v num">3</div></div>
+            <div class="metric"><div class="k">Skipped</div><div class="v na">Not reported</div></div>
+          </div>
+          <section class="panel" aria-labelledby="res-h">
+            <div class="panel-head"><h3 id="res-h">Results by entity</h3></div>
+            <div class="table-wrap">
+              <table class="entity">
+                <caption class="sr-only">Records written to Shopify per entity</caption>
+                <thead><tr><th scope="col">Entity</th><th scope="col">Created in Shopify as</th><th scope="col" class="r">Processed</th><th scope="col" class="r">Source total</th><th scope="col">Status</th></tr></thead>
+                <tbody>
+                  <tr class="done"><td data-label="Entity" class="ename">Brands</td><td data-label="Shopify" class="dest">Product vendors</td><td data-label="Processed" class="r num">42</td><td data-label="Total" class="r num">42</td><td data-label="Status"><span class="badge success"><span class="dot"></span>Done</span></td></tr>
+                  <tr class="done"><td data-label="Entity" class="ename">Categories</td><td data-label="Shopify" class="dest">Custom collections</td><td data-label="Processed" class="r num">118</td><td data-label="Total" class="r num">118</td><td data-label="Status"><span class="badge success"><span class="dot"></span>Done</span></td></tr>
+                  <tr><td data-label="Entity" class="ename">Products</td><td data-label="Shopify" class="dest">Products</td><td data-label="Processed" class="r num">3,197</td><td data-label="Total" class="r num">3,200</td><td data-label="Status"><span class="badge warning"><span class="dot"></span>3 short</span></td></tr>
+                  <tr><td data-label="Entity" class="ename">Customers</td><td data-label="Shopify" class="dest">Customers</td><td data-label="Processed" class="r num">0</td><td data-label="Total" class="r num">0</td><td data-label="Status"><span class="badge neutral"><span class="dot"></span>Nothing to move</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="panel-foot">
+              <span class="small muted">Full log kept on the job record.</span>
+              <button type="button" class="btn btn-secondary"><svg class="icon" aria-hidden="true"><use href="#i-arrow-left"/></svg>Back to project overview</button>
+            </div>
+          </section>
+        </div>
+
+      </div>
+    </div>
+    <p class="small muted" style="margin-top:var(--space-3)">Try: resize to 390 px, Tab through the frame, toggle “Reduce motion”. In “Connection failed”, focus moves to the error summary and its link jumps to the failing field.</p>
+  </section>
+
+  <!-- ═════════════════ AUDIT ═════════════════ -->
+  <section id="audit" class="doc-section" aria-labelledby="h-audit">
+    <header>
+      <p class="eyebrow">1 · Audit (source-read)</p>
+      <h2 id="h-audit" class="doc-h2">What the app does today</h2>
+      <p class="lede">Read from <code>frontend/src/App.jsx</code> (3,010 lines, single component), <code>App.css</code>, <code>backend/main.py</code>, <code>backend/models.py</code> and <code>backend/services/migration_service.py</code>. Stack confirmed: React 19 + Vite, plain CSS, FastAPI, SQLite via SQLAlchemy, FastAPI <code>BackgroundTasks</code>, REST polling. No tests exist in the repo. Observations below are from source; the running app was not rendered in this pass.</p>
+    </header>
+
+    <h3 class="doc-h3">Reachable views (state <code>activePage</code>)</h3>
+    <div class="doc-table-wrap">
+      <table class="doc-table">
+        <thead><tr><th>View</th><th>Route</th><th>Render fn</th><th>Conditional states found</th></tr></thead>
+        <tbody>
+          <tr><td>Projects list</td><td><code>/</code>, <code>/project</code></td><td><code>renderProjects</code></td><td>loading spinner · empty card · grid of cards (status badge + emoji, Open, Delete → native <code>confirm</code>)</td></tr>
+          <tr><td>New project wizard</td><td><code>/project/step1–5</code></td><td><code>renderNewProjectWizard</code></td><td>5 steps: Details, BigCommerce, Shopify, Modules, Confirm. Step 3 has OAuth redirect + custom-app guide (<code>&lt;details&gt;</code>). Next disabled until each store is “valid”. Data persisted to <code>localStorage</code>.</td></tr>
+          <tr><td>Project overview</td><td><code>/project/:name</code></td><td><code>renderProjectOverview</code></td><td>Next-steps checklist (4 rows, “Locked”) · BC + Shopify credential cards (Update / Save &amp; validate, error banner) · module scope grid (Select all / Clear all → <code>confirm</code>) · dependency warning · Start migration · settings · last job · notes</td></tr>
+          <tr><td>Lifecycle</td><td><code>…/lifecycle</code></td><td><code>renderLifecycle</code></td><td>14 phases list + detail; LOCKED message; per-phase buttons; “Mark complete”</td></tr>
+          <tr><td>Mapping rules</td><td><code>…/mapping-rules</code></td><td><code>renderMappingRules</code></td><td>loading · table with select + text input (uncontrolled, read by DOM id) · Save rule · Reset → <code>confirm</code></td></tr>
+          <tr><td>Data browser ×7</td><td><code>…/products</code> etc.</td><td><code>renderDataPage</code></td><td>Only when BC is VALID and module selected. loading · empty · table with select-all, pagination (15/page), Migrate selected / Migrate all</td></tr>
+          <tr><td>Progress</td><td><code>…/progress</code></td><td><code>renderProgress</code></td><td>% + gradient bar · per-entity “done / total” · log terminal (fake traffic-light dots) · Cancel (running/pending) · Back (failed/cancelled)</td></tr>
+          <tr><td>Complete</td><td><code>…/complete</code></td><td><code>renderComplete</code></td><td>🎉 + “All selected entities have been successfully transferred” + migrated counts</td></tr>
+          <tr><td>Shell</td><td>—</td><td><code>renderSidebar</code>, top bar, toasts</td><td>Sidebar (mobile drawer + overlay), connection dots in footer, top-bar “Connected” pill, toasts auto-dismiss 4 s</td></tr>
+          <tr><td>OAuth callback page</td><td><code>/api/shopify/callback</code></td><td>backend HTML</td><td>Dark inline-styled page with ✅/❌, auto-redirect after 3 s</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 class="doc-h3" style="margin-top:var(--space-8)">Action → handler → request → visible result</h3>
+    <div class="doc-table-wrap">
+      <table class="doc-table">
+        <thead><tr><th>Action</th><th>Handler</th><th>Enabled when</th><th>Request</th><th>Result</th></tr></thead>
+        <tbody>
+          <tr><td>Test BC (wizard)</td><td><code>handleWizardValidateBC</code></td><td>store hash filled, not loading</td><td><code>POST /api/settings</code> with Shopify fields = <code>"placeholder"</code></td><td><code>bc_connected</code> → valid/invalid, toast; <code>error</code> string</td></tr>
+          <tr><td>Test Shopify (wizard)</td><td><code>handleWizardValidateSF</code></td><td>store name filled</td><td>same endpoint, BC = placeholder</td><td><code>sf_connected</code>; error banner on step 3</td></tr>
+          <tr><td>Connect via OAuth</td><td><code>handleWizardOAuthSF</code> / <code>&lt;a href&gt;</code></td><td>store name filled</td><td>creates draft project + connection, then <code>location.assign(/api/shopify/auth…)</code></td><td>leaves app; returns via callback page</td></tr>
+          <tr><td>Create project</td><td><code>handleWizardCreateProject</code></td><td>not creating</td><td><code>POST|PATCH /api/projects</code>, <code>POST …/connections</code> ×2, <code>PUT …/modules</code></td><td>toast, back to list, wizard reset</td></tr>
+          <tr><td>Update (overview)</td><td><code>handleUpdateBC/SF</code></td><td>store field filled</td><td><code>POST …/connections</code></td><td>status reset to NOT_TESTED</td></tr>
+          <tr><td>Save &amp; validate</td><td><code>handleSaveAndValidateBC/SF</code></td><td>store field filled</td><td><code>POST …/connections</code> then <code>POST …/connections/{id}/validate</code></td><td><code>validation_status</code>, <code>error</code>; reload project</td></tr>
+          <tr><td>Toggle module</td><td>inline onClick → <code>handleUpdateProjectModules</code></td><td>always (not while migrating for bulk)</td><td><code>PUT …/modules</code></td><td>optimistic; auto-adds hard deps / removes dependents; rollback on error</td></tr>
+          <tr><td>Start migration</td><td><code>handleStartMigration</code></td><td>BC VALID, SF VALID, ≥1 module</td><td><code>POST …/migrate {entities}</code> (filtered to brands, categories, products, customers, orders)</td><td>→ progress view, polling starts</td></tr>
+          <tr><td>Migrate selected</td><td><code>handleMigrateSelected</code></td><td>not migrating</td><td><code>POST …/migrate {entities, &lt;entity&gt;_ids}</code>; products adds brands</td><td>→ progress view</td></tr>
+          <tr><td>Poll status</td><td><code>startProjectPolling</code></td><td>after start, or on load if latest job running/pending</td><td><code>GET …/migration/status</code> every 1000 ms</td><td>sets <code>progress</code>, <code>logs</code>; stops on completed (→ complete view), failed, cancelled. Non-OK or network error is silently ignored.</td></tr>
+          <tr><td>Cancel</td><td><code>handleCancel</code></td><td>status running|pending</td><td><code>POST …/migration/cancel</code> (backend accepts running only)</td><td>no UI feedback beyond button label</td></tr>
+          <tr><td>Advance phase</td><td><code>advanceLifecyclePhase</code></td><td>phase not LOCKED</td><td><code>POST …/lifecycle/advance/{id}</code></td><td>toast, status update</td></tr>
+          <tr><td>Save / reset mapping</td><td><code>handleUpdateMapping</code>, <code>handleResetMappings</code></td><td>—</td><td><code>PUT …/mappings/{id}</code>, <code>POST …/mappings/reset</code></td><td>toast, reload</td></tr>
+          <tr><td>Delete project</td><td><code>handleDeleteProject</code></td><td>after native confirm</td><td><code>DELETE /api/projects/{id}</code></td><td>toast, list refresh</td></tr>
+          <tr><td>Export CSV</td><td>lifecycle phase 4</td><td>phase unlocked</td><td><code>GET …/export/csv</code> via synthetic link click</td><td>download + phase marked complete</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 class="doc-h3" style="margin-top:var(--space-8)">Data shapes used by the UI (field names only)</h3>
+    <div class="grid-2">
+      <div class="doc-card tight small"><strong>Migration job</strong> (<code>MigrationJobStatus</code>)<br><code>status</code> idle|pending|running|completed|failed|cancelled · <code>run_type</code> · <code>started_at</code> · <code>total_/migrated_</code> × categories, brands, products, customers, orders · optional <code>total_errors</code>, <code>total_warnings</code>, <code>total_skipped</code></div>
+      <div class="doc-card tight small"><strong>Log</strong> (<code>LogSchema</code>)<br><code>id</code> · <code>timestamp</code> · <code>level</code> INFO|WARNING|ERROR · <code>message</code>. Status endpoint returns the latest 50.<br><strong>Connection</strong>: <code>platform</code> · <code>validation_status</code> NOT_TESTED|VALID|INVALID|PARTIAL · <code>validation_error</code> · <code>store_domain</code></div>
+    </div>
+    <p class="small muted" style="margin-top:var(--space-3)">Run order in <code>migration_service.py</code>: <strong>brands → categories → products → customers → orders</strong>. Brands become the product vendor; categories become custom collections. The job has no “current entity” field — the current stage must be derived as the first selected entity with <code>migrated &lt; total</code>. The code contains no customer password-reset guidance, so the design does not add any.</p>
+
+    <h3 class="doc-h3" style="margin-top:var(--space-8)">Problems found</h3>
+    <div class="grid-2">
+      <div class="doc-card"><ul class="clean small">
+        <li><strong>Direction unclear.</strong> “BC → Shopify” appears only as small meta text; no labelled source/destination anywhere.</li>
+        <li><strong>Hierarchy.</strong> 7+ panels on overview with equal weight; two “Start migration” buttons; status badge duplicated.</li>
+        <li><strong>Decoration.</strong> Gradient buttons/text, glow, glassmorphism blur, radial background blobs, shimmer on bar, lift-on-hover cards, fake terminal dots.</li>
+        <li><strong>Consistency.</strong> ~300 inline <code>style</code> objects override CSS; three different card backgrounds; label sizes 0.68–0.95 rem.</li>
+        <li><strong>Readability.</strong> <code>--text-tertiary #5a6377</code> on <code>#06070b</code> ≈ 3.2:1 — fails for body text; uppercase 0.68 rem labels.</li>
+      </ul></div>
+      <div class="doc-card"><ul class="clean small">
+        <li><strong>Error recovery.</strong> Errors appear in toasts that vanish in 4 s; field-level errors absent; failed poll requests silently ignored.</li>
+        <li><strong>False success.</strong> Complete view claims “successfully transferred” regardless of warnings; lifecycle phases 7–8 show “Validation clean!” / “0 errors” from a <code>setTimeout</code>, not a request.</li>
+        <li><strong>Accessibility.</strong> Clickable <code>div</code>s (nav, project cards, module cards, wizard steps) without role/keyboard; no visible focus style on most controls; log has no <code>role="log"</code>.</li>
+        <li><strong>Responsiveness.</strong> Overview grids hard-coded <code>1fr 1fr</code> inline (ignore media queries); lifecycle is fixed <code>320px 1fr</code>; tables nowrap.</li>
+        <li><strong>Security note.</strong> Wizard writes access tokens to <code>localStorage</code> (<code>bc_to_sf_wizard_data</code>). Flag for Prompt 2; do not change behaviour silently.</li>
+      </ul></div>
+    </div>
+
+    <h3 class="doc-h3" style="margin-top:var(--space-8)">Emoji &amp; decorative symbol inventory → replacement</h3>
+    <div class="doc-table-wrap">
+      <table class="doc-table">
+        <thead><tr><th>Where</th><th>Current</th><th>Replacement</th></tr></thead>
+        <tbody>
+          <tr><td><code>STATUS_CONFIG</code> icons (18 statuses)</td><td>📝🔌✅🔍📊🗺️🧪⚗️👀🚀⚡📤🔄📋🎉⏸️🚫📦</td><td>Remove. Status badge = text label + dot; tone from <code>color</code> (success/warning/error/running/neutral).</td></tr>
+          <tr><td><code>MODULE_CATEGORIES</code> headers</td><td>📦 👥 📋 🌐</td><td>Remove; plain section headings.</td></tr>
+          <tr><td><code>MODULE_REGISTRY.icon</code> (backend, 20)</td><td>🏷️📂📦🔀🖼️📊👥📍👨‍👩‍👧‍👦💰🎁📋💳🚚↩️📄📝🗂️🔗🏷️</td><td>Frontend ignores <code>icon</code>; optional key→SVG map (box, folder, tag, users, receipt, layers, file). Backend field left untouched.</td></tr>
+          <tr><td>Sidebar brand</td><td>⚡ in gradient tile</td><td>Wordmark “Migration Engine”, no tile.</td></tr>
+          <tr><td>Empty states</td><td>🚀 📭</td><td>No icon; heading + one sentence + action.</td></tr>
+          <tr><td>Wizard / validation</td><td>✓ step, ✅ ❌ ℹ️, 📦 🛍️ icon circles</td><td><code>i-check</code>; status badge; neutral platform mark “BC” / “S”.</td></tr>
+          <tr><td>Guides &amp; links</td><td>🔑 headings, 🔗 OAuth</td><td>Plain heading in disclosure; <code>i-external</code> on “Connect with OAuth instead”.</td></tr>
+          <tr><td>Banners</td><td>⚠️ (error + warning), 🔒 locked</td><td><code>i-alert</code> (error), <code>i-warn</code> (warning), <code>i-lock</code> (locked).</td></tr>
+          <tr><td>Overview headings</td><td>📋 ⚙️ 📊 📝 📦</td><td>Remove.</td></tr>
+          <tr><td>Start button text</td><td>“…Modules 🚀”, “…Migrate 🔒”</td><td>“Start migration” + <code>i-play</code>; disabled reason shown as text next to button.</td></tr>
+          <tr><td>Progress labels</td><td>📂🏷️📦👥📋</td><td>Text entity names in table.</td></tr>
+          <tr><td>Complete view</td><td>🎉 + bounceIn</td><td>Success notice with <code>i-check-circle</code>, no animation.</td></tr>
+          <tr><td>Data table placeholders</td><td>📦 🏷️ 🔀 thumbnail</td><td>Empty 36 px neutral square (decorative, <code>aria-hidden</code>).</td></tr>
+          <tr><td>Lifecycle buttons</td><td>🔍📦💾🔄🗺️🧪⚡⚗️🚀✓</td><td>Text only; <code>i-download</code> for CSV export.</td></tr>
+          <tr><td>Toasts</td><td>✅ ❌ ℹ️</td><td><code>i-check-circle</code> / <code>i-alert</code> / <code>i-info</code>, <code>aria-hidden</code>.</td></tr>
+          <tr><td>Button text arrows</td><td>→ ← in “Next: … →”, “Open →”, “← Back”</td><td><code>i-arrow-right</code>/<code>i-arrow-left</code> SVG, or plain text.</td></tr>
+          <tr><td>CSS <code>content</code></td><td><code>.custom-check:checked::after { content: '✓' }</code></td><td>Native checkbox with <code>accent-color</code>, or masked SVG check.</td></tr>
+          <tr><td>Pagination</td><td>« ‹ › »</td><td><code>i-chevron-left/right</code> with <code>aria-label</code> “First/Previous/Next/Last page”.</td></tr>
+          <tr><td>Log terminal header</td><td>red/yellow/green dots, “migration-worker.log”</td><td>Remove dots; heading “Worker log”.</td></tr>
+          <tr><td>Backend OAuth pages</td><td>✅ ❌ in <code>&lt;h1&gt;</code></td><td>Out of scope for frontend; note for backend copy pass.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="small muted" style="margin-top:var(--space-2)">Never rewritten: merchant data, stored log <code>message</code> text, <code>validation_error</code> strings, raw API values.</p>
+  </section>
+
+  <!-- ═════════════════ RESEARCH ═════════════════ -->
+  <section id="research" class="doc-section" aria-labelledby="h-research">
+    <header>
+      <p class="eyebrow">2 · Research</p>
+      <h2 id="h-research" class="doc-h2">Evidence</h2>
+      <p class="lede">Browsing in this pass was limited to search-result excerpts (written guidance, no screenshots). Sources not actually inspected are listed as gaps rather than described.</p>
+    </header>
+    <div class="doc-table-wrap">
+      <table class="doc-table">
+        <thead><tr><th>Source (inspected)</th><th>Observation (written guidance)</th><th>Use here</th><th>Leave out</th></tr></thead>
+        <tbody>
+          <tr><td><a href="https://design-system.service.gov.uk/components/error-summary/">GOV.UK error summary</a></td><td>Show an error summary at the top <em>and</em> an error message next to each field; summary items link to the field.</td><td>Connection failure: summary with link to the failing token field, inline message under it.</td><td>“There is a problem” generic title — name the store instead.</td></tr>
+          <tr><td><a href="https://ownego.github.io/polaris-vue/components/IndexTable">Polaris IndexTable (Vue port of docs)</a></td><td>Numeric cells and their headings are right-aligned and use the numeric text style.</td><td>Right-aligned tabular counts in scope, progress and result tables.</td><td>Bulk-action sticky bars — not needed for 5 rows.</td></tr>
+          <tr><td><a href="https://shopify.dev/docs/api/app-home/latest/patterns/compositions/index-table">Shopify index table composition</a></td><td>Scannable list; checkboxes for bulk selection; row actions revealed per row.</td><td>Data browser keeps checkbox selection + “Migrate selected”.</td><td>Search/filter chrome — no API support.</td></tr>
+          <tr><td><a href="https://compound.thephoenixgroup.com/latest/components/components/progress-bar/usage-d3ozL4mO">Compound progress bar usage</a></td><td>Progress bar for a known process; spinner/indeterminate when duration or total is unknown.</td><td>Indeterminate bar while totals are 0 / pending.</td><td>Percent-only display without counts.</td></tr>
+          <tr><td><a href="https://github.com/carbon-design-system/carbon/discussions/11637">Carbon progress-bar discussion</a></td><td>Guidance lets teams remove the bar and its result after success.</td><td>Keep results visible after completion — a migration needs the record.</td><td>Auto-removing results.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="notice info" style="margin-top:var(--space-4)">
+      <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
+      <div class="notice-body"><p class="notice-title">Not inspected in this pass</p><p>Matrixify, BigCommerce BigDesign, AWS DMS task monitoring, Linear UI redesign, Vercel Geist, Stripe Dashboard, IBM Carbon component page, GitHub Actions logs. No observations are claimed for them. Recommended before Prompt 2: confirm BigDesign form label/hint conventions and GitHub Actions failed-step highlighting against the log design here.</p></div>
+    </div>
+  </section>
+
+  <!-- ═════════════════ DIRECTION ═════════════════ -->
+  <section id="direction" class="doc-section" aria-labelledby="h-dir">
+    <header>
+      <p class="eyebrow">3 · Direction</p>
+      <h2 id="h-dir" class="doc-h2">Two layouts, same failure, one choice</h2>
+      <p class="lede">Both tested against: a running products import and a Shopify token failure.</p>
+    </header>
+    <div class="grid-2">
+      <div class="doc-card option chosen">
+        <p class="eyebrow">Option A · selected</p>
+        <h3 class="doc-h3">Transfer rail</h3>
+        <p class="small muted">Single column under a top bar + tabs. Sticky-free transfer summary (Source → Destination) first, then the one panel that matters for the state, then the log.</p>
+        <div class="mock" aria-hidden="true">
+          <div class="row" style="grid-template-columns:1fr 24px 1fr"><div class="b"></div><div></div><div class="b err"></div></div>
+          <div class="b navy" style="height:40px"></div>
+          <div class="b" style="height:56px"></div>
+        </div>
+        <table class="score"><tbody>
+          <tr><td>Transfer direction</td><td>Strong</td></tr><tr><td>Spot blocker</td><td>Strong — failing store card turns red</td></tr>
+          <tr><td>Long-run legibility</td><td>Good</td></tr><tr><td>Phone</td><td>Strong — stacks naturally</td></tr><tr><td>Fit with code</td><td>High — maps to existing views</td></tr>
+        </tbody></table>
+      </div>
+      <div class="doc-card option">
+        <p class="eyebrow">Option B</p>
+        <h3 class="doc-h3">Split console</h3>
+        <p class="small muted">Left column: entity list + stores. Right: large log console and job details.</p>
+        <div class="mock" aria-hidden="true">
+          <div class="row" style="grid-template-columns:1fr 2fr"><div class="row"><div class="b"></div><div class="b err"></div><div class="b navy"></div></div><div class="b" style="height:84px"></div></div>
+        </div>
+        <table class="score"><tbody>
+          <tr><td>Transfer direction</td><td>Weak — stores separated vertically</td></tr><tr><td>Spot blocker</td><td>Medium</td></tr>
+          <tr><td>Long-run legibility</td><td>Strong log</td></tr><tr><td>Phone</td><td>Weak — collapses to tabs</td></tr><tr><td>Fit with code</td><td>Medium — new layout shell</td></tr>
+        </tbody></table>
+      </div>
+    </div>
+    <p style="margin-top:var(--space-4)"><strong>Decision: Option A.</strong> Trade-off accepted: the log gets less height (280 px, scrollable) in exchange for unmistakable direction, a phone layout that needs no reorganisation, and reuse of current views. The 260 px sidebar is replaced by a slim top bar + project tabs, giving the work about 20% more width on desktop.</p>
+  </section>
+
+  <!-- ═════════════════ TOKENS ═════════════════ -->
+  <section id="tokens" class="doc-section" aria-labelledby="h-tokens">
+    <header>
+      <p class="eyebrow">4 · Tokens</p>
+      <h2 id="h-tokens" class="doc-h2">Colour, with measured contrast</h2>
+      <p class="lede">Ratios below are calculated live in this page from the token values (WCAG 2.x relative luminance). Targets: 4.5:1 text, 3:1 large text, control boundaries and focus.</p>
+    </header>
+    <div class="swatches" id="swatches"></div>
+
+    <h3 class="doc-h3" style="margin-top:var(--space-8)">Spacing · radii · sizes</h3>
+    <div class="grid-2">
+      <div class="doc-card stack" id="space-scale"></div>
+      <div class="doc-card small">
+        <table class="doc-table" style="border:0"><tbody>
+          <tr><td>Radius sm / md / lg</td><td class="num">6 / 8 / 10 px — badges / controls / panels</td></tr>
+          <tr><td>Control height</td><td class="num">44 px default · 36 px dense (table rows, preview switcher)</td></tr>
+          <tr><td>Icons</td><td class="num">16 px inline · 20 px notices · 1.75 stroke</td></tr>
+          <tr><td>Content max</td><td class="num">1120 px · forms 640 px per column</td></tr>
+          <tr><td>Grid</td><td>12-col fluid, 24 px gutter (lg), 16 px (sm)</td></tr>
+          <tr><td>Breakpoints</td><td>sm &lt; 640 · md 640–1023 · lg ≥ 1024; stacking at 768 and 480</td></tr>
+          <tr><td>Borders</td><td>1 px subtle for structure; 1 px control (#848E99) for inputs; 2 px for invalid input</td></tr>
+          <tr><td>Shadow</td><td>Only toasts and dialogs (<code>--shadow-overlay</code>)</td></tr>
+        </tbody></table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═════════════════ TYPE ═════════════════ -->
+  <section id="type" class="doc-section" aria-labelledby="h-type">
+    <header>
+      <p class="eyebrow">5 · Typography</p>
+      <h2 id="h-type" class="doc-h2">System sans, tabular counts, selective mono</h2>
+    </header>
+    <div class="doc-card">
+      <div class="type-row"><span class="spec">Page · 26→30 / 1.2 / 600</span><span style="font-size:var(--text-page);line-height:1.2;font-weight:600;letter-spacing:-.01em">Spring catalogue move</span></div>
+      <div class="type-row"><span class="spec">Section · 17 / 1.35 / 600</span><span style="font-size:17px;font-weight:600">Migration scope</span></div>
+      <div class="type-row"><span class="spec">Body · 15 / 1.55 / 400</span><span>Products move with their variants. Brands become the product vendor.</span></div>
+      <div class="type-row"><span class="spec">Label · 14 / 1.4 / 500</span><span style="font-size:14px;font-weight:500">Admin access token</span></div>
+      <div class="type-row"><span class="spec">Support · 13 / 1.45 / 400</span><span class="small muted">Saving resets status to “Not tested”.</span></div>
+      <div class="type-row"><span class="spec">Metric · 24 / 1.2 / 600 tnum</span><span class="num" style="font-size:24px;font-weight:600">1,248 <span class="muted" style="font-size:15px;font-weight:400">of 3,200 processed</span></span></div>
+      <div class="type-row"><span class="spec">Mono · 13 / 1.6</span><span class="mono">14:02:11  ERROR  ShopifyAPIError: 422 Unprocessable Entity</span></div>
+      <div class="type-row"><span class="spec">Eyebrow · 12 / 600 / +4%</span><span class="eyebrow" style="margin:0">Destination</span></div>
+    </div>
+    <p class="small muted" style="margin-top:var(--space-3)">Mono is used only for store hashes, domains, tokens, job IDs, timestamps and log lines. Uppercase is limited to 12 px role labels (Source / Destination).</p>
+  </section>
+
+  <!-- ═════════════════ ICONS ═════════════════ -->
+  <section id="icons" class="doc-section" aria-labelledby="h-icons">
+    <header>
+      <p class="eyebrow">6 · Icons</p>
+      <h2 id="h-icons" class="doc-h2">Local SVG set</h2>
+      <p class="lede">24 grid, 1.75 stroke, round caps, <code>currentColor</code>. Words first; an icon is added only where it speeds recognition. Decorative icons get <code>aria-hidden="true"</code>; icon-only buttons get an <code>aria-label</code>.</p>
+    </header>
+    <div class="icon-grid" id="icon-grid"></div>
+  </section>
+
+  <!-- ═════════════════ COMPONENTS ═════════════════ -->
+  <section id="components" class="doc-section" aria-labelledby="h-comp">
+    <header>
+      <p class="eyebrow">7 · Components</p>
+      <h2 id="h-comp" class="doc-h2">Specimens with every state</h2>
+    </header>
+
+    <div class="stack">
+      <div class="doc-card">
+        <h3 class="doc-h3">Buttons</h3>
+        <div class="btn-row" style="gap:var(--space-3)">
+          <button type="button" class="btn"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>Start migration</button>
+          <button type="button" class="btn" style="--_bg:var(--color-action-hover)">Hover</button>
+          <button type="button" class="btn" style="--_bg:var(--color-action-active)">Active</button>
+          <button type="button" class="btn" style="box-shadow:var(--focus-ring)">Focus-visible</button>
+          <button type="button" class="btn" aria-busy="true"><span class="spinner" aria-hidden="true"></span>Validating…</button>
+          <button type="button" class="btn" disabled>Disabled</button>
+        </div>
+        <div class="btn-row" style="gap:var(--space-3);margin-top:var(--space-3)">
+          <button type="button" class="btn btn-secondary">Secondary</button>
+          <button type="button" class="btn btn-ghost">Ghost link</button>
+          <button type="button" class="btn btn-danger"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg>Cancel migration</button>
+          <button type="button" class="btn btn-secondary btn-sm">Dense 36</button>
+          <button type="button" class="btn btn-secondary" aria-label="Delete project" style="width:44px;padding:0"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></button>
+        </div>
+        <p class="small muted" style="margin-top:var(--space-3)">One primary per panel. Disabled primary is paired with a visible reason, e.g. “Validate both stores to start”. Busy keeps width stable and sets <code>aria-busy</code>.</p>
+      </div>
+
+      <div class="grid-2">
+        <div class="doc-card form-stack">
+          <h3 class="doc-h3" style="margin:0">Inputs</h3>
+          <div class="field"><label for="s1">Default</label><input id="s1" class="input" placeholder="Example placeholder"></div>
+          <div class="field"><label for="s2">Error</label><input id="s2" class="input mono" aria-invalid="true" aria-describedby="s2e" value="shp_123"><span id="s2e" class="field-error"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span>Token must start with shpat_</span></span></div>
+          <div class="field"><label for="s3">Disabled</label><input id="s3" class="input" disabled value="Set by mapping type"></div>
+          <div class="field"><label for="s4">Long value</label><input id="s4" class="input mono" value="very-long-merchant-store-name-for-the-spring-2027-relaunch.myshopify.com"></div>
+        </div>
+        <div class="doc-card">
+          <h3 class="doc-h3">Status badges</h3>
+          <div class="btn-row">
+            <span class="badge neutral"><span class="dot"></span>Not tested</span>
+            <span class="badge running"><span class="dot"></span>Validating</span>
+            <span class="badge success"><span class="dot"></span>Connected</span>
+            <span class="badge error"><span class="dot"></span>Failed</span>
+            <span class="badge warning"><span class="dot"></span>Action required</span>
+            <span class="badge neutral"><svg class="icon" style="width:12px;height:12px" aria-hidden="true"><use href="#i-lock"/></svg>Locked</span>
+          </div>
+          <h3 class="doc-h3" style="margin-top:var(--space-6)">Job vs entity status</h3>
+          <p class="small muted">Job status (top-right of job panel) comes from <code>job.status</code> only. Entity status is derived from counts and never claims more than the job says.</p>
+          <table class="doc-table" style="margin-top:var(--space-3)"><tbody>
+            <tr><td>Job</td><td>pending → <em>Queued</em> · running → <em>Running</em> · completed → <em>Completed</em> · failed → <em>Failed</em> · cancelled → <em>Cancelled</em></td></tr>
+            <tr><td>Entity</td><td>Waiting · In progress · Done (migrated = total) · Stopped (job failed while current) · Nothing to move (total 0)</td></tr>
+          </tbody></table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="doc-card stack">
+          <h3 class="doc-h3" style="margin:0">Progress</h3>
+          <div class="progress-summary"><div><div class="stage">Migrating products</div><div class="count"><strong class="num">1,248</strong> of <strong class="num">3,200</strong> processed</div></div><div class="pct num">39%</div><div class="bar" role="progressbar" aria-label="Known total example" aria-valuenow="39" aria-valuemin="0" aria-valuemax="100"><i style="width:39%"></i></div></div>
+          <div class="progress-summary"><div><div class="stage">Counting source records</div><div class="count">Total not reported yet</div></div><div class="pct num muted" style="font-size:15px">—</div><div class="bar indeterminate" role="progressbar" aria-label="Unknown total example"><i></i></div></div>
+          <div class="progress-summary"><div><div class="stage">Nothing to migrate</div><div class="count"><strong class="num">0</strong> of <strong class="num">0</strong> records</div></div><div class="pct num muted" style="font-size:15px">—</div><div class="bar" aria-hidden="true"><i></i></div></div>
+        </div>
+        <div class="doc-card stack">
+          <h3 class="doc-h3" style="margin:0">Notices</h3>
+          <div class="notice error"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><div class="notice-body"><p class="notice-title">Shopify connection failed</p><p class="long-text mono small">Error: getaddrinfo ENOTFOUND aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.myshopify.com</p></div></div>
+          <div class="notice warning"><svg class="icon" aria-hidden="true"><use href="#i-warn"/></svg><div class="notice-body"><p class="notice-title">Dependency warning</p><p>Inventory requires Product variants.</p></div></div>
+          <div class="notice success"><svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg><div class="notice-body"><p class="notice-title">BigCommerce connected</p></div></div>
+          <div class="notice info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><div class="notice-body"><p class="notice-title">OAuth needs the same Partners organisation</p><p>Otherwise use an Admin API token.</p></div></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="doc-card">
+          <h3 class="doc-h3">Next-steps checklist</h3>
+          <div class="panel">
+            <ul class="checklist">
+              <li><span class="check-ic ok" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span><span><span class="t">Source connected</span><br><span class="d">BigCommerce · abc123xyz</span></span><span class="badge success">Done</span></li>
+              <li><span class="check-ic todo" aria-hidden="true"></span><span><span class="t">Destination connected</span><br><span class="d">Validation pending</span></span><span class="badge warning">Action required</span></li>
+              <li><span class="check-ic ok" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span><span><span class="t">Scope selected</span><br><span class="d">4 modules</span></span><span class="badge success">Done</span></li>
+              <li><span class="check-ic lock" aria-hidden="true"></span><span><span class="t">Run migration</span><br><span class="d">Unlocks when both stores are connected</span></span><span class="badge neutral">Locked</span></li>
+            </ul>
+          </div>
+        </div>
+        <div class="doc-card stack">
+          <h3 class="doc-h3" style="margin:0">Empty &amp; loading</h3>
+          <div class="panel panel-body">
+            <p style="font-weight:600">No projects yet</p>
+            <p class="small muted" style="margin:4px 0 12px">Each project holds one BigCommerce source and one Shopify destination.</p>
+            <button type="button" class="btn"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New project</button>
+          </div>
+          <div class="panel panel-body" aria-busy="true" aria-label="Loading projects">
+            <span class="skel" style="width:40%"></span><span class="skel" style="width:85%;margin-top:10px"></span><span class="skel" style="width:70%;margin-top:10px"></span>
+          </div>
+          <button type="button" class="btn btn-secondary" id="toast-demo">Show toast</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═════════════════ MOTION ═════════════════ -->
+  <section id="motion" class="doc-section" aria-labelledby="h-motion">
+    <header>
+      <p class="eyebrow">8 · Motion</p>
+      <h2 id="h-motion" class="doc-h2">Brief, functional, optional</h2>
+      <p class="lede">Motion only confirms change or shows ongoing work. Everything collapses to instant under <code>prefers-reduced-motion: reduce</code> (and the preview toggle). No bounce, confetti, shimmer on determinate bars, or hover lift.</p>
+    </header>
+    <div class="doc-table-wrap">
+      <table class="doc-table">
+        <thead><tr><th>Token</th><th>Value</th><th>Used for</th><th>Reduced motion</th></tr></thead>
+        <tbody>
+          <tr><td><code>--dur-instant</code></td><td>80 ms</td><td>Button press offset</td><td>None</td></tr>
+          <tr><td><code>--dur-fast</code></td><td>140 ms</td><td>Hover/focus colour, disclosure chevron, toast exit</td><td>Instant</td></tr>
+          <tr><td><code>--dur-base</code></td><td>220 ms · <code>cubic-bezier(.2,0,0,1)</code></td><td>View fade-in (6 px), toast enter, new log line</td><td>Instant</td></tr>
+          <tr><td><code>--dur-slow</code></td><td>360 ms</td><td>Progress-bar width between polls</td><td>Jumps</td></tr>
+          <tr><td>Loop: flow</td><td>1.1 s linear</td><td>Dashed arrow in transfer summary, <em>only while running</em></td><td>Static arrow</td></tr>
+          <tr><td>Loop: breathe</td><td>1.6 s</td><td>Running badge dot</td><td>Static dot</td></tr>
+          <tr><td>Loop: indeterminate</td><td>1.4 s</td><td>Bar when total unknown</td><td>Full-width 35% tint</td></tr>
+          <tr><td>Loop: spinner</td><td>0.8 s</td><td>Busy buttons</td><td>Static ring + “…” label</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="doc-card motion-demo" style="margin-top:var(--space-4)">
+      <div class="transfer is-running" style="flex:1;min-width:280px;grid-template-columns:1fr 72px 1fr">
+        <div class="store"><span class="role">Source</span><span class="platform">BigCommerce</span></div>
+        <div class="direction" aria-hidden="true"><svg viewBox="0 0 56 24"><path class="flow" d="M2 12h44" stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round"/><path d="m42 6 8 6-8 6" stroke="currentColor" stroke-width="1.75" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+        <div class="store"><span class="role">Destination</span><span class="platform">Shopify</span></div>
+      </div>
+      <span class="badge running"><span class="dot"></span>Running</span>
+      <span class="spinner" style="color:var(--color-action)" aria-hidden="true"></span>
+      <div class="bar indeterminate" style="width:160px" aria-hidden="true"><i></i></div>
+    </div>
+  </section>
+
+  <!-- ═════════════════ VIEW MAP ═════════════════ -->
+  <section id="views" class="doc-section" aria-labelledby="h-views">
+    <header>
+      <p class="eyebrow">9 · View map</p>
+      <h2 id="h-views" class="doc-h2">Every audited view → its design</h2>
+    </header>
+    <div class="doc-table-wrap">
+      <table class="doc-table">
+        <thead><tr><th>View</th><th>First thing seen</th><th>Layout</th><th>Copy examples</th></tr></thead>
+        <tbody>
+          <tr><td>Shell</td><td>Product name, breadcrumb, project status badge</td><td>56 px top bar + project tabs (Overview, Lifecycle, Mapping rules, Data browser). Sidebar removed; mobile uses scrollable tabs, no drawer.</td><td>“Projects › Spring catalogue move”</td></tr>
+          <tr><td>Projects list</td><td>Project rows with transfer pair + status</td><td>Table/list: name, source hash, destination domain (mono, wraps), status, created. Row is a real link; Delete is a secondary button with confirm.</td><td>“No projects yet”</td></tr>
+          <tr><td>Wizard (5 steps kept)</td><td>Step name + store role</td><td>Same connection panels as overview; step indicator as ordered list with text “Step 2 of 5: BigCommerce source”.</td><td>“Test connection” (wizard keeps its existing label) · “Next: Shopify destination”</td></tr>
+          <tr><td>Overview</td><td>Transfer summary + next-steps checklist</td><td>Transfer → checklist → connection panels (2-col ≥768) → scope → project details. One Start button, in scope footer.</td><td>“Validate both stores to start”</td></tr>
+          <tr><td>Lifecycle</td><td>Current phase + status</td><td>Phase list (left ≥1024, top list on phone) + detail panel. Simulated phases labelled “Mark complete (manual)” — no fake success toasts.</td><td>“Locked until Map is complete”</td></tr>
+          <tr><td>Mapping rules</td><td>Source field → Shopify target</td><td>Dense table, 36 px controls; disabled path input explains why.</td><td>“Direct fields map to a fixed Shopify field”</td></tr>
+          <tr><td>Data browser</td><td>Entity name + total + selection</td><td>Index table, right-aligned numbers, chevron pagination with labels.</td><td>“Migrate 12 selected” · “Migrate all products”</td></tr>
+          <tr><td>Progress</td><td>Stage, counts, job status, blocker</td><td>See preview “Running”, “Total unknown”, “Status unavailable”, “Failed”.</td><td>“Migrating products · 1,248 of 3,200 processed”</td></tr>
+          <tr><td>Complete</td><td>Job outcome + totals</td><td>Success notice (neutral wording) + metrics strip (only supplied totals) + per-entity results.</td><td>“Migration job completed”, “Not reported”</td></tr>
+          <tr><td>Toasts</td><td>—</td><td>Bottom-right, ink background, dismiss button, 6 s; never the only place an error appears.</td><td>“Mapping rule saved”</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ═════════════════ A11Y ═════════════════ -->
+  <section id="a11y" class="doc-section" aria-labelledby="h-a11y">
+    <header>
+      <p class="eyebrow">10 · Accessibility</p>
+      <h2 id="h-a11y" class="doc-h2">Keyboard order &amp; screen-reader feedback</h2>
+    </header>
+    <div class="grid-2">
+      <div class="doc-card small">
+        <p class="doc-h3">Keyboard order (overview)</p>
+        <ol class="clean">
+          <li>Skip link → main</li><li>Breadcrumb “Projects”</li><li>Project tabs (arrow keys not required; plain links)</li>
+          <li>Error summary link (if present, receives focus on failure)</li>
+          <li>BigCommerce fields → Show token → Save → Save &amp; validate</li>
+          <li>Shopify fields → Show token → guide disclosure → OAuth → Save → Save &amp; validate</li>
+          <li>Scope rows (checkboxes) → Start migration</li>
+        </ol>
+        <p class="doc-h3" style="margin-top:var(--space-4)">Progress view</p>
+        <ol class="clean"><li>Failure notice (focused on failure)</li><li>Cancel migration</li><li>Log region (focusable, scrollable)</li></ol>
+      </div>
+      <div class="doc-card small">
+        <p class="doc-h3">Announcements</p>
+        <ul class="clean">
+          <li>Validation result: badge text change inside <code>aria-live="polite"</code> region per store: “Shopify: Failed”.</li>
+          <li>Connection failure: error summary <code>role="alert"</code>, focus moved, links to field; field has <code>aria-invalid</code> + <code>aria-describedby</code>.</li>
+          <li>Progress: <code>role="progressbar"</code> with <code>aria-valuenow</code>; polite announcement only on stage change or every 10%, never every poll.</li>
+          <li>Status unavailable: <code>role="status"</code> once, after 5 consecutive failed polls.</li>
+          <li>Job failed / completed: <code>role="alert"</code> / <code>role="status"</code>.</li>
+          <li>Log: <code>role="log"</code>, not live (too noisy); level is a text word, not colour only.</li>
+          <li>All decorative SVG <code>aria-hidden</code>; icon-only buttons labelled.</li>
+        </ul>
+        <p class="doc-h3" style="margin-top:var(--space-4)">Checks in this pass</p>
+        <ul class="clean">
+          <li>Contrast: computed in-page (see Tokens).</li>
+          <li>Reflow 320 px, 200% zoom, 390/768/1440 widths: checked in the built-in browser where available — see summary in chat.</li>
+          <li>Reduced motion: media query + preview toggle.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═════════════════ PROTECT ═════════════════ -->
+  <section id="protect" class="doc-section" aria-labelledby="h-protect">
+    <header>
+      <p class="eyebrow">11 · For Prompt 2</p>
+      <h2 id="h-protect" class="doc-h2">Behaviours the implementation must protect</h2>
+    </header>
+    <div class="doc-card">
+      <ol class="clean">
+        <li>Polling: 1 s interval on <code>GET /api/projects/{id}/migration/status</code>; starts after start/migrate-selected and on load when latest job is running|pending; stops on completed, failed, cancelled; cleared on unmount. A failed poll must never be shown as a failed migration.</li>
+        <li>Start enablement: BC VALID ∧ Shopify VALID ∧ ≥1 module; request entities filtered to brands, categories, products, customers, orders. “Migrate selected” sends <code>&lt;entity&gt;_ids</code> and adds brands for products.</li>
+        <li>Cancel only shown for running|pending; backend accepts only running.</li>
+        <li>Saving a connection resets it to NOT_TESTED; “Save &amp; validate” is two sequential requests.</li>
+        <li>Wizard: placeholder trick on <code>/api/settings</code>, <code>localStorage</code> keys (<code>bc_to_sf_wizard_*</code>), URL <code>/project/stepN</code>, OAuth redirect with <code>redirect_back</code>, step 3 → 4 auto-advance after OAuth.</li>
+        <li>Module dependency logic: auto-add hard deps, cascade-remove dependents, optimistic update with rollback, 5 s guard (<code>moduleUpdateTimestampRef</code>).</li>
+        <li>Routing by project name or id, <code>popstate</code> handling, unknown project → <code>/project</code>.</li>
+        <li>Native confirms for delete project, reset mappings, clear all modules (may be replaced by an accessible dialog with the same wording and consequence).</li>
+        <li>Log auto-scroll to newest on update; latest 50 lines only.</li>
+        <li>Progress % semantics: sum across selected entities; 0 total → 0, not 100.</li>
+        <li>Data browser only when BC VALID and module selected; 15 rows/page.</li>
+        <li>Raw strings (<code>validation_error</code>, log <code>message</code>, merchant data) rendered verbatim with wrapping, never rewritten.</li>
+      </ol>
+    </div>
+  </section>
+</main>
+
+<div class="toast-host" id="toasts" aria-live="polite"></div>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (s, r = document) => r.querySelector(s);
+  const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+  const fmt = n => n.toLocaleString('en-US');
+
+  /* ── Contrast computation (WCAG relative luminance) ── */
+  const css = getComputedStyle(document.documentElement);
+  const tok = n => css.getPropertyValue(n).trim();
+  function lum(hex) {
+    const h = hex.replace('#', '');
+    const c = [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16) / 255)
+      .map(v => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  }
+  const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+  const pairs = [
+    ['Ink on surface', '--color-text', '--color-surface', 4.5],
+    ['Ink on canvas', '--color-text', '--color-canvas', 4.5],
+    ['Secondary on surface', '--color-text-secondary', '--color-surface', 4.5],
+    ['Secondary on canvas', '--color-text-secondary', '--color-canvas', 4.5],
+    ['Tertiary on surface', '--color-text-tertiary', '--color-surface', 4.5],
+    ['Tertiary on canvas', '--color-text-tertiary', '--color-canvas', 4.5],
+    ['Tertiary on sunken', '--color-text-tertiary', '--color-surface-sunken', 4.5],
+    ['White on action', '--color-text-inverse', '--color-action', 4.5],
+    ['Action text on surface', '--color-action-text', '--color-surface', 4.5],
+    ['Control border on surface', '--color-border-control', '--color-surface', 3],
+    ['Focus ring on surface', '--color-focus', '--color-surface', 3],
+    ['Success text on bg', '--color-success-text', '--color-success-bg', 4.5],
+    ['Warning text on bg', '--color-warning-text', '--color-warning-bg', 4.5],
+    ['Error text on bg', '--color-error-text', '--color-error-bg', 4.5],
+    ['Error text on surface', '--color-error-text', '--color-surface', 4.5],
+    ['Running text on bg', '--color-running-text', '--color-running-bg', 4.5],
+    ['Neutral text on bg', '--color-neutral-text', '--color-neutral-bg', 4.5],
+    ['Ink on error bg', '--color-text', '--color-error-bg', 4.5],
+    ['Ink on warning bg', '--color-text', '--color-warning-bg', 4.5],
+    ['White on ink (toast)', '--color-text-inverse', '--color-text', 4.5],
+  ];
+  const sw = $('#swatches');
+  pairs.forEach(([name, fg, bg, min]) => {
+    const f = tok(fg), b = tok(bg), r = ratio(f, b);
+    const ok = r >= min;
+    const el = document.createElement('div');
+    el.className = 'swatch';
+    el.innerHTML = `<div class="chip" style="background:${b};color:${f}">${name.split(' on ')[0]}</div>
+      <div class="meta"><strong>${name}</strong><br><code>${fg}</code> ${f}<br><code>${bg}</code> ${b}<br>
+      <span class="${ok ? 'pass' : 'fail'}">${r.toFixed(2)}:1 ${ok ? 'pass' : 'fail'}</span> <span class="muted">(min ${min}:1)</span></div>`;
+    sw.appendChild(el);
+  });
+  window.__contrast = pairs.map(([n, f, b, m]) => ({ n, r: +ratio(tok(f), tok(b)).toFixed(2), m }));
+
+  /* ── Spacing scale ── */
+  const sp = $('#space-scale');
+  [1,2,3,4,5,6,8,10,12,16].forEach(k => {
+    const v = tok('--space-' + k);
+    const row = document.createElement('div');
+    row.className = 'space-row';
+    row.innerHTML = `<span style="width:76px">--space-${k}</span><i style="width:${v}"></i><span>${v}</span>`;
+    sp.appendChild(row);
+  });
+
+  /* ── Icon grid ── */
+  const ig = $('#icon-grid');
+  const iconUse = {
+    'i-link':'Validate / connect','i-play':'Start migration','i-alert':'Error','i-warn':'Warning','i-check':'Done','i-check-circle':'Success notice',
+    'i-info':'Info','i-x':'Dismiss','i-stop':'Cancel job','i-arrow-left':'Back','i-arrow-right':'Next','i-chevron-right':'Disclosure / page',
+    'i-chevron-left':'Previous page','i-plus':'New project','i-lock':'Locked','i-eye':'Show secret','i-refresh':'Retrying','i-download':'Export CSV',
+    'i-trash':'Delete','i-external':'Leaves app (OAuth)','i-box':'Products','i-folder':'Categories','i-tag':'Brands','i-users':'Customers',
+    'i-receipt':'Orders','i-layers':'Variants','i-file':'Pages','i-list':'Lifecycle','i-map':'Mapping','i-key':'Token guide','i-pause':'Paused',
+    'i-archive':'Archived','i-wifi-off':'Status unavailable'
+  };
+  Object.entries(iconUse).forEach(([id, label]) => {
+    const c = document.createElement('div');
+    c.className = 'icon-cell';
+    c.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${id}"/></svg><span>${label}<br><code>${id}</code></span>`;
+    ig.appendChild(c);
+  });
+
+  /* ── Reveal secret toggle ── */
+  $$('[data-reveal]').forEach(btn => btn.addEventListener('click', () => {
+    const input = document.getElementById(btn.getAttribute('aria-controls'));
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    btn.textContent = show ? 'Hide' : 'Show';
+    btn.setAttribute('aria-pressed', String(show));
+  }));
+
+  /* ── Busy demo (no request is made) ── */
+  $$('[data-busy-demo]').forEach(btn => btn.addEventListener('click', () => {
+    if (btn.getAttribute('aria-busy') === 'true') return;
+    const label = $('.label', btn), orig = label.textContent;
+    btn.setAttribute('aria-busy', 'true'); label.textContent = 'Validating…';
+    setTimeout(() => { btn.removeAttribute('aria-busy'); label.textContent = orig; toast('Preview only — no request was sent', 'info'); }, 1400);
+  }));
+
+  /* ── Toasts ── */
+  function toast(msg, type = 'success') {
+    const host = $('#toasts');
+    const t = document.createElement('div');
+    t.className = 'toast';
+    const ic = type === 'error' ? 'i-alert' : type === 'info' ? 'i-info' : 'i-check-circle';
+    t.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${ic}"/></svg><span>${msg}</span><button type="button" aria-label="Dismiss notification"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>`;
+    const close = () => { t.classList.add('leaving'); setTimeout(() => t.remove(), 160); };
+    $('button', t).addEventListener('click', close);
+    host.appendChild(t);
+    setTimeout(close, 6000);
+  }
+  $('#toast-demo').addEventListener('click', () => toast('Mapping rule saved'));
+
+  /* ── Reduced motion toggle ── */
+  $('#rm-toggle').addEventListener('change', e => document.body.classList.toggle('rm', e.target.checked));
+
+  /* ── Preview state machine (synthetic) ── */
+  const ENT = [
+    { k: 'brands', name: 'Brands', dest: 'Product vendors', total: 42 },
+    { k: 'categories', name: 'Categories', dest: 'Custom collections', total: 118 },
+    { k: 'products', name: 'Products', dest: 'Products', total: 3200 },
+    { k: 'customers', name: 'Customers', dest: 'Customers', total: 0 },
+  ];
+  let done = { brands: 42, categories: 118, products: 1088, customers: 0 };
+  let timer = null, logTimer = null, lastAnnounced = -1;
+
+  const badge = (tone, text) => `<span class="badge ${tone}"><span class="dot"></span>${text}</span>`;
+
+  function setStores(src, dst) {
+    $('#src-state').innerHTML = badge(...src);
+    $('#dst-state').innerHTML = badge(...dst);
+    $('#store-src').classList.toggle('is-error', src[0] === 'error');
+    $('#store-dst').classList.toggle('is-error', dst[0] === 'error');
+    $('#bc-badge').outerHTML = `<span id="bc-badge" class="badge ${src[0]}"><span class="dot"></span>${src[1]}</span>`;
+    $('#sf-badge').outerHTML = `<span id="sf-badge" class="badge ${dst[0]}"><span class="dot"></span>${dst[1]}</span>`;
+  }
+  function setBar(tone, text) {
+    $('#bar-badge').outerHTML = `<span id="bar-badge" class="badge ${tone}"><span class="dot"></span>${text}</span>`;
+  }
+
+  function renderEntities(mode) {
+    const body = $('#entity-body');
+    const current = ENT.find(e => e.total > 0 && done[e.k] < e.total);
+    body.innerHTML = ENT.map(e => {
+      const d = mode === 'counting' ? 0 : done[e.k];
+      const t = mode === 'counting' ? null : e.total;
+      let st, cls = '';
+      if (mode === 'counting') st = badge('neutral', 'Waiting');
+      else if (e.total === 0) st = badge('neutral', 'Nothing to move');
+      else if (d >= e.total) { st = badge('success', 'Done'); cls = 'done'; }
+      else if (current && current.k === e.k) {
+        if (mode === 'failed') { st = badge('error', 'Stopped'); cls = 'is-failed'; }
+        else { st = badge('running', 'In progress'); cls = 'is-current'; }
+      } else st = badge('neutral', 'Waiting');
+      const pct = t ? Math.round(d / t * 100) : 0;
+      return `<tr class="${cls}">
+        <td data-label="Entity" class="ename">${e.name}</td>
+        <td data-label="Shopify" class="dest">${e.dest}</td>
+        <td data-label="Processed" class="r num">${t === null ? '—' : fmt(d)}</td>
+        <td data-label="Total" class="r num">${t === null ? 'Counting…' : fmt(t)}</td>
+        <td data-label="Progress"><span class="mini-bar" aria-hidden="true"><i style="width:${pct}%"></i></span></td>
+        <td data-label="Status">${st}</td></tr>`;
+    }).join('');
+    return current;
+  }
+
+  function renderJob(mode) {
+    const totalAll = ENT.reduce((s, e) => s + e.total, 0);
+    const doneAll = Object.values(done).reduce((s, v) => s + v, 0);
+    const pct = totalAll ? Math.min(100, Math.round(doneAll / totalAll * 100)) : 0;
+    const bar = $('#job-bar'), fill = $('i', bar);
+    const current = renderEntities(mode);
+    bar.classList.remove('indeterminate', 'failed', 'done');
+    if (mode === 'counting') {
+      bar.classList.add('indeterminate'); bar.removeAttribute('aria-valuenow'); fill.style.width = '';
+      $('#stage-label').textContent = 'Counting source records';
+      $('#count-label').innerHTML = 'Totals not reported yet';
+      $('#pct').textContent = '—';
+    } else {
+      fill.style.width = pct + '%'; bar.setAttribute('aria-valuenow', pct);
+      if (mode === 'failed') bar.classList.add('failed');
+      $('#stage-label').textContent = current ? (mode === 'failed' ? `Stopped during ${current.name.toLowerCase()}` : `Migrating ${current.name.toLowerCase()}`) : 'Finishing';
+      $('#count-label').innerHTML = `<strong class="num">${fmt(doneAll)}</strong> of <strong class="num">${fmt(totalAll)}</strong> records processed across selected entities`;
+      $('#pct').textContent = pct + '%';
+      const step = Math.floor(pct / 10);
+      if (mode === 'running' && step !== lastAnnounced) { lastAnnounced = step; $('#live-progress').textContent = `${current ? current.name : 'Job'}: ${pct}% overall`; }
+    }
+  }
+
+  const LOGS = [
+    ['INFO', 'Fetched 42 brands from BigCommerce'],
+    ['INFO', 'Brands applied as product vendor values'],
+    ['INFO', 'Created 118 custom collections'],
+    ['WARNING', 'Category "Clearance / Old stock" has no products; collection created empty'],
+    ['INFO', 'Products page 12 of 32 received (100 items)'],
+  ];
+  let clock = 14 * 3600 + 1 * 60 + 50;
+  const ts = () => { clock++; const h = Math.floor(clock / 3600), m = Math.floor(clock % 3600 / 60), s = clock % 60; return [h, m, s].map(v => String(v).padStart(2, '0')).join(':'); };
+  function addLog(level, msg, animate = true) {
+    const body = $('#log-body');
+    const line = document.createElement('div');
+    line.className = `log-line ${level}${animate ? ' enter' : ''}`;
+    const word = level === 'WARNING' ? 'Warning' : level === 'ERROR' ? 'Error' : 'Info';
+    line.innerHTML = `<span class="ts num">${ts()}</span><span class="lvl">${word}</span><span class="msg"></span>`;
+    $('.msg', line).textContent = msg;   // raw text, never HTML
+    body.appendChild(line);
+    while (body.children.length > 50) body.firstChild.remove();
+    body.scrollTop = body.scrollHeight;
+  }
+  function seedLogs(extra) {
+    $('#log-body').innerHTML = ''; clock = 14 * 3600 + 1 * 60 + 50;
+    LOGS.forEach(([l, m]) => addLog(l, m, false));
+    (extra || []).forEach(([l, m]) => addLog(l, m, false));
+  }
+
+  function stopTimers() { clearInterval(timer); clearInterval(logTimer); timer = logTimer = null; }
+
+  function show(view) {
+    stopTimers();
+    $$('.switcher button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === view)));
+    $$('.view').forEach(v => v.classList.toggle('active', v.dataset.for.split(' ').includes(view)));
+    const transfer = $('#transfer');
+    transfer.classList.toggle('is-running', view === 'running' || view === 'counting');
+    $('#error-summary').hidden = view !== 'connect-error';
+    $('#sf-token-err').hidden = view !== 'connect-error';
+    $('#sf-token').toggleAttribute('aria-invalid', view === 'connect-error');
+    if (view === 'connect-error') $('#sf-token').setAttribute('aria-invalid', 'true');
+    $('#unreachable-notice').hidden = view !== 'unreachable';
+    $('#failed-notice').hidden = view !== 'failed';
+    $('#cancel-btn').hidden = !(view === 'running' || view === 'counting' || view === 'unreachable');
+    const jb = $('#job-badge');
+
+    switch (view) {
+      case 'connect':
+        setBar('neutral', 'Connecting'); setStores(['success', 'Connected'], ['neutral', 'Not tested']); break;
+      case 'connect-error':
+        setBar('warning', 'Action required'); setStores(['success', 'Connected'], ['error', 'Failed']);
+        setTimeout(() => $('#error-summary').focus(), 0); break;
+      case 'ready':
+        setBar('success', 'Ready'); setStores(['success', 'Connected'], ['success', 'Connected']); break;
+      case 'running':
+        setBar('running', 'Migrating'); setStores(['success', 'Connected'], ['success', 'Connected']);
+        jb.className = 'badge running'; jb.innerHTML = '<span class="dot"></span>Running';
+        if (done.products >= 3200) done.products = 1088;
+        seedLogs(); renderJob('running');
+        timer = setInterval(() => {
+          done.products = Math.min(3200, done.products + 16 + Math.floor(Math.random() * 18));
+          renderJob('running');
+          if (done.products >= 3200) { stopTimers(); addLog('INFO', 'Products complete'); }
+        }, 1000);
+        logTimer = setInterval(() => addLog('INFO', `Created product ${fmt(done.products)} of 3,200 (synthetic SKU-${String(done.products).padStart(5, '0')})`), 2200);
+        break;
+      case 'counting':
+        setBar('running', 'Migrating'); setStores(['success', 'Connected'], ['success', 'Connected']);
+        jb.className = 'badge neutral'; jb.innerHTML = '<span class="dot"></span>Queued';
+        $('#log-body').innerHTML = ''; addLog('INFO', 'Job queued; reading source counts', false);
+        renderJob('counting'); break;
+      case 'unreachable':
+        setBar('running', 'Migrating'); setStores(['success', 'Connected'], ['success', 'Connected']);
+        jb.className = 'badge neutral'; jb.innerHTML = '<span class="dot"></span>Last known: Running';
+        done.products = 1248; seedLogs(); renderJob('unreachable'); break;
+      case 'failed':
+        setBar('error', 'Blocked'); setStores(['success', 'Connected'], ['success', 'Connected']);
+        jb.className = 'badge error'; jb.innerHTML = '<span class="dot"></span>Failed';
+        done.products = 1248;
+        seedLogs([['ERROR', 'ShopifyAPIError: 422 Unprocessable Entity — variants[0].sku_value_too_long_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'], ['ERROR', 'Job stopped at product 1,249 of 3,200']]);
+        renderJob('failed');
+        setTimeout(() => $('#failed-notice').focus(), 0); break;
+      case 'complete':
+        setBar('success', 'Complete'); setStores(['success', 'Connected'], ['success', 'Connected']); break;
+    }
+  }
+
+  $$('.switcher button').forEach(b => b.addEventListener('click', () => show(b.dataset.view)));
+  // Error-summary link moves focus to the field (GOV.UK pattern)
+  $('#error-summary a').addEventListener('click', e => { e.preventDefault(); const f = $('#sf-token'); f.focus(); f.scrollIntoView({ block: 'center' }); });
+  // Inert product buttons: never submit
+  $$('#frame button:not([data-reveal]):not([data-busy-demo])').forEach(b => b.addEventListener('click', e => { e.preventDefault(); toast('Preview only — action not performed', 'info'); }));
+
+  show('connect');
+})();
+</script>
+</body>
+</html>
