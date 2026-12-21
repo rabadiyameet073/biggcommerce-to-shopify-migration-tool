@@ -5,6 +5,12 @@ brands, categories, products, customers and orders. You can move everything or o
 You connect two stores, choose what to move, press start, and watch it happen. No coding, no CSV files,
 no copy-pasting.
 
+## Demo Video
+
+[![Watch the BigCommerce → Shopify Migration Tool video (1:20)](./docs/bigcommerce-video-thumbnail.jpg)](./Bigcommerce.mp4)
+
+*Click the preview above to open [`Bigcommerce.mp4`](./Bigcommerce.mp4) (1:20, 1080p, 60 fps).*
+
 ---
 
 ## 1. Vision
